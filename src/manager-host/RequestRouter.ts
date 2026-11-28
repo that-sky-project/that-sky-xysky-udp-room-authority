@@ -1,11 +1,11 @@
 import { UdpEndpointResolver, type UdpResolutionScope } from './UdpEndpointResolver.js'
 import type { CrossCoordinator } from './CrossCoordinator.js'
-import { applyCapacityFacts } from './CapacityFacts.js'
+import { applyCapacityFacts, readCapacityFacts } from './CapacityFacts.js'
 import type { DebugEventInput, DebugEventLog } from './DebugEventLog.js'
 import type { NodeRegistry } from './NodeRegistry.js'
 import type { PolicyEngine } from './PolicyEngine.js'
 import type { ReservationTracker } from './ReservationTracker.js'
-import type { RoomCache } from './RoomCache.js'
+import type { RoomCache, RoomLevelFacts } from './RoomCache.js'
 import type { Logger } from '../infra/logger/logger.js'
 import { asUnixMs, type PlayerId, type RoomId, type UdpHost } from '../types/branded.js'
 import type {
@@ -35,7 +35,11 @@ interface AllocationFlight {
   promise: Promise<IAllocationReply>
 }
 
-const EMPTY_LEVELS: ReadonlySet<number> = new Set<number>()
+const EMPTY_LEVEL_FACTS: RoomLevelFacts = {
+  levels: new Set<number>(),
+  unknown: 0,
+  tracked: 0
+}
 
 export class RequestRouter {
   private stopped = false
@@ -56,7 +60,8 @@ export class RequestRouter {
     /** Structured operational history surfaced by GET /debug/logs. */
     private readonly events?: DebugEventLog,
     /** Shared occupancy includes allocation and migration holds exactly once. */
-    private readonly effectivePlayersOf?: (room: RoomSnapshot) => number
+    private readonly effectivePlayersOf?: (room: RoomSnapshot) => number,
+    private readonly playerLevelOf?: (playerId: PlayerId) => number | undefined
   ) {
     this.ownsEndpoints = !options.endpoints
     this.endpoints = options.endpoints ?? new UdpEndpointResolver()
@@ -116,8 +121,28 @@ export class RequestRouter {
   ): Promise<IAllocationReply> {
     if (retries >= 3) throw new HermesError(ErrorCode.STALE_PLAN, 'allocation room changed repeatedly during address resolution')
     const playerId = request.playerId
+    const level = this.requestLevel(request)
+    const trackedFacts = this.rooms.levelFactsByRoom()
+    const factsFor = (
+      room: RoomSnapshot,
+      tracked: Map<RoomId, RoomLevelFacts> = trackedFacts,
+      excludeHolder?: PlayerId
+    ): RoomLevelFacts => {
+      const base = tracked.get(room.roomId)
+      const held = this.reservations.levelFacts(room.roomId, excludeHolder)
+      const inbound = this.moveReserved(room.roomId)
+      if (!base && held.tracked === 0 && inbound === 0) return EMPTY_LEVEL_FACTS
+      const levels = new Set<number>(base?.levels ?? [])
+      for (const levelId of held.levels) levels.add(levelId)
+      return {
+        levels,
+        unknown: (base?.unknown ?? 0) + held.unknown + inbound,
+        tracked: (base?.tracked ?? 0) + held.tracked + inbound
+      }
+    }
     const knownLocation = this.rooms.getPlayerLocation(playerId)
-    if (knownLocation) {
+    const protectedLevel = level !== undefined && this.policy.isProtectedLevel(level)
+    if (knownLocation && !protectedLevel) {
       const room = this.rooms.getRoom(knownLocation.roomId)
       if (room) {
         const endpoint = await scope.resolve(room)
@@ -156,7 +181,8 @@ export class RequestRouter {
       if (room) {
         const { udpHost } = await scope.resolve(room)
         if (!this.sameEndpoint(room)) return this.requestRoom(request, signal, scope, retries + 1)
-        if (this.reservations.confirmedHoldFor(playerId) === held) {
+        if (this.reservations.confirmedHoldFor(playerId) === held &&
+            this.policy.allowsLevel(level, factsFor(room, trackedFacts, playerId), room)) {
           this.record({
             category: 'allocation', event: 'allocation.reused',
             message: `player ${playerId} reuses acknowledged room ${room.roomId}`,
@@ -177,10 +203,7 @@ export class RequestRouter {
     const context = {
       playerId,
       region: request.region,
-      level:
-        request.level !== undefined && request.level > 0
-          ? request.level
-          : undefined,
+      level,
       preferences: request.preferences
     }
 
@@ -189,11 +212,11 @@ export class RequestRouter {
       preferredFillTarget: this.options.preferredFillTarget,
       limit: this.options.candidateRoomLimit
     })
-    const levelsByRoom = this.rooms.levelsByRoom()
     for (const [roomId, state] of this.backoff) {
       if (state.until <= Date.now()) this.backoff.delete(roomId)
     }
     let attempts = 0
+    let degraded: { room: RoomSnapshot; udpHost: UdpHost; expiresAt: number } | undefined
 
     while (candidates.length > 0 && attempts < (this.options.maxAttempts ?? 8)) {
       if (signal?.aborted) throw signal.reason ?? this.cancelled()
@@ -203,7 +226,7 @@ export class RequestRouter {
         nodeHealth,
         room => this.effectivePlayersOf?.(room) ??
           (this.reservations.effectivePlayers(room) + this.moveReserved(room.roomId)),
-        room => levelsByRoom.get(room.roomId) ?? EMPTY_LEVELS,
+        factsFor,
         room => (this.backoff.get(room.roomId)?.until ?? 0) <= Date.now()
       )
       if (!selection) break
@@ -213,12 +236,17 @@ export class RequestRouter {
       )
       if (index >= 0) candidates.splice(index, 1)
 
-      if (!this.reservations.tryAcquire(selection.room, playerId)) continue
+      if (!this.reservations.tryAcquire(selection.room, playerId, level)) continue
 
       attempts += 1
       try {
         const { udpHost } = await scope.resolve(selection.room)
         if (!this.sameEndpoint(selection.room)) throw new HermesError(ErrorCode.STALE_PLAN, 'allocation target endpoint changed')
+        const current = this.rooms.getRoom(selection.room.roomId) ?? selection.room
+        if (this.policy.hasProtectedLevels &&
+            !this.policy.allowsLevel(level, factsFor(current, this.rooms.levelFactsByRoom(), playerId), current)) {
+          throw new HermesError(ErrorCode.STALE_PLAN, 'allocation target level composition changed')
+        }
         if (this.reservations.roomFor(playerId) !== selection.room.roomId) throw new HermesError(ErrorCode.STALE_PLAN, 'allocation hold expired during DNS')
         const connectedAt = this.nodes.getTransport?.(selection.room.nodeId)?.connectedAt
         const ack = await this.withSignal(this.coordinator.reserveRoom(
@@ -237,6 +265,36 @@ export class RequestRouter {
             ack.data
           )
         }
+        if (protectedLevel && selection.levelTier === 0) {
+          const nodeFacts = readCapacityFacts(ack.data)
+          const nodeEmpty = nodeFacts !== undefined &&
+            nodeFacts.physicalPlayers === 0 &&
+            (nodeFacts.reservedSlots ?? 0) <= 1
+          if (!nodeEmpty) {
+            this.reservations.release(playerId)
+            this.record({
+              category: 'allocation',
+              event: 'allocation.protected_retry',
+              message: `protected level ${level} preferred an empty room; node reports room ${selection.room.roomId} not empty`,
+              roomId: selection.room.roomId,
+              nodeId: selection.room.nodeId,
+              playerIds: [playerId],
+              data: {
+                level,
+                physicalPlayers: nodeFacts?.physicalPlayers ?? null,
+                reservedSlots: nodeFacts?.reservedSlots ?? null,
+                nodeFactsMissing: nodeFacts === undefined
+              }
+            })
+            const fallbackRoom = this.rooms.getRoom(selection.room.roomId) ?? selection.room
+            const rawExpiresAt = (ack.data as Record<string, unknown> | undefined)?.expiresAt
+            if (degraded === undefined && typeof rawExpiresAt === 'number' &&
+                !this.hasProtectedOccupant(fallbackRoom)) {
+              degraded = { room: fallbackRoom, udpHost, expiresAt: rawExpiresAt }
+            }
+            continue
+          }
+        }
         const data = ack.data as Record<string, unknown> | undefined
         const expiresAt = data?.expiresAt
         if (typeof expiresAt !== 'number' ||
@@ -245,6 +303,7 @@ export class RequestRouter {
         }
         this.backoff.delete(selection.room.roomId)
 
+        const assignedFacts = factsFor(selection.room)
         this.log?.info(
           {
             playerId,
@@ -255,6 +314,8 @@ export class RequestRouter {
             capacity: selection.room.capacity,
             level: context.level ?? null,
             rawLevel: request.level ?? null,
+            roomLevels: [...assignedFacts.levels],
+            unknownLevelPlayers: assignedFacts.unknown,
             candidates: candidates.length + 1
           },
           'room allocated'
@@ -275,6 +336,8 @@ export class RequestRouter {
             capacity: selection.room.capacity,
             level: context.level ?? null,
             rawLevel: request.level ?? null,
+            roomLevels: [...assignedFacts.levels],
+            unknownLevelPlayers: assignedFacts.unknown,
             candidates: candidates.length + 1
           }
         })
@@ -291,6 +354,27 @@ export class RequestRouter {
           continue
         }
         throw error
+      }
+    }
+
+    if (degraded !== undefined && protectedLevel) {
+      const room = this.rooms.getRoom(degraded.room.roomId) ?? degraded.room
+      if (this.sameEndpoint(degraded.room) && degraded.expiresAt > Date.now() &&
+          !this.hasProtectedOccupant(room)) {
+        this.record({
+          category: 'allocation',
+          event: 'allocation.degraded',
+          message: `player ${playerId} -> degraded mixed-level room ${room.roomId} (no empty room available)`,
+          roomId: room.roomId,
+          nodeId: room.nodeId,
+          playerIds: [playerId],
+          data: { level: level ?? null, rawLevel: request.level ?? null,
+            players: room.players, capacity: room.capacity, expiresAt: degraded.expiresAt }
+        })
+        return {
+          code: ErrorCode.OK,
+          data: this.assignmentFor(room, degraded.udpHost, degraded.expiresAt)
+        }
       }
     }
 
@@ -320,6 +404,19 @@ export class RequestRouter {
       ErrorCode.NO_CAPACITY,
       'no room capacity is currently available'
     )
+  }
+
+  private hasProtectedOccupant (room: RoomSnapshot): boolean {
+    for (const levelId of this.rooms.levelFactsByRoom().get(room.roomId)?.levels ?? []) {
+      if (this.policy.isProtectedLevel(levelId)) return true
+    }
+    return false
+  }
+  private requestLevel (request: IAllocationRequest): number | undefined {
+    if (request.level !== undefined && request.level > 0) return request.level
+    const known = this.rooms.getPlayerLocation(request.playerId)?.level ??
+      this.playerLevelOf?.(request.playerId)
+    return known !== undefined && known > 0 ? known : undefined
   }
 
   private cancelled (): HermesError {

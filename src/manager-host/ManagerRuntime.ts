@@ -133,7 +133,8 @@ export const createManagerRuntime = (
     roomId => moves.telemetry.reserved(roomId),
     logger,
     events,
-    room => moves.effectivePlayers(room) + reservations.count(room.roomId)
+    room => moves.effectivePlayers(room) + reservations.count(room.roomId),
+    playerId => moves.telemetry.get(playerId)?.levelId
   )
   return {
     endpoints,

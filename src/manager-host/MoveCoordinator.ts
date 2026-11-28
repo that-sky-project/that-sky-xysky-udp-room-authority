@@ -54,6 +54,7 @@ export type PlanSkipReason =
   | 'target_not_candidate'
   | 'plan_too_large'
   | 'isolation_no_target'
+  | 'protected_level'
   | 'stale_observation'
   | 'legacy_identity'
   | 'telemetry_rejected'
@@ -77,6 +78,7 @@ export class MoveCoordinator {
   private readonly syncRequestedAt = new Map<string, number>()
   private readonly skipEvents = new Map<string, number>()
   private readonly lastSkipByRoom = new Map<string, { reason: PlanSkipReason; at: number }>()
+  private readonly protectedLevels: Set<number>
   private stopPromise: Promise<void> | undefined
 
   public constructor (
@@ -99,6 +101,11 @@ export class MoveCoordinator {
       onReset: roomId => this.roomStability.delete(roomId), onAccepted: () => this.requestPlan() })
     this.planner = new MovePlanner(options.planner)
     this.levelIsolationPlanner = new LevelIsolationPlanner(options.levelIsolation)
+    this.protectedLevels = new Set(
+      (options.levelIsolation?.protectedLevels ?? []).filter(
+        id => Number.isInteger(id) && id > 0
+      )
+    )
     this.executor = new MoveExecutor(nodes, pending, cross, this.telemetry, {
       reservationTtlMs: options.reservationTtlMs ?? 35_000, prepareTtlMs: options.reservationTtlMs ?? 35_000,
       prepareTimeoutMs: options.prepareTimeoutMs ?? options.moveTransactionTimeoutMs ?? 15_000,
@@ -107,7 +114,8 @@ export class MoveCoordinator {
       validateTarget: expected => {
         const current = rooms.getRoom(expected.roomId)
         return current !== undefined && current.nodeId === expected.nodeId &&
-          current.udpHost === expected.udpHost && current.udpPort === expected.udpPort
+          current.udpHost === expected.udpHost && current.udpPort === expected.udpPort &&
+          !this.hasProtectedOccupant(current)
       },
       effectivePlayersOf: room => options.effectivePlayersOf?.(room) ?? this.effectivePlayers(room),
       applyTargetFacts: (room, facts) => this.applyTargetFacts(room, facts)
@@ -323,6 +331,24 @@ export class MoveCoordinator {
     }
     return undefined
   }
+  private isProtectedLevel (level: number | undefined): boolean {
+    return level !== undefined && this.protectedLevels.has(level)
+  }
+  private hasProtectedOccupant (room: RoomSnapshot): boolean {
+    if (this.protectedLevels.size === 0) return false
+    return this.telemetry.listKnownRoom(room.roomId)
+      .some(player => this.isProtectedLevel(player.levelId))
+  }
+  private protectedPlayersIn (plannedIds: readonly string[]): string[] {
+    if (this.protectedLevels.size === 0) return []
+    const result: string[] = []
+    for (const id of plannedIds) {
+      const level = this.telemetry.get(id as PlayerId)?.levelId ??
+        this.rooms.getPlayerLocation(id as PlayerId)?.level
+      if (this.isProtectedLevel(level)) result.push(id)
+    }
+    return result
+  }
   private sourceUnchanged (tx: MoveTransaction, ignoreHardBonds = false): boolean {
     if (!this.active(tx)) return false
     const now = Date.now()
@@ -337,6 +363,7 @@ export class MoveCoordinator {
         (expected.levelId === undefined || item.levelId === expected.levelId) && (expected.lvSeq === undefined || item.lvSeq === expected.lvSeq)
     })
     if (!unchanged) return false
+    if (this.protectedPlayersIn(tx.plannedIds).length > 0) return false
     // Debug/manual moves deliberately override affinity bonds; automatic plans still close the bond again at commit time.
     return ignoreHardBonds || this.bondedPeerOutsidePlan(tx.plannedIds, tx.sourceRoomId, Date.now()) === undefined
   }
@@ -344,6 +371,16 @@ export class MoveCoordinator {
     const now = Date.now()
     if (!plan.playerIds.length) return { tx: undefined, reason: undefined }
     if (plan.playerIds.length > 7) return { tx: undefined, reason: 'plan_too_large' }
+    const protectedPlayers = this.protectedPlayersIn(plan.playerIds)
+    const protectedTarget = this.hasProtectedOccupant(target)
+    if (protectedPlayers.length > 0 || protectedTarget) {
+      this.record({ category: 'move', event: 'plan.rejected',
+        message: `plan rejected: protected level quarantine ${source.roomId} -> ${target.roomId}`,
+        roomId: source.roomId, playerIds: [...plan.playerIds],
+        data: { moveReason: plan.reason, sourceRoomId: source.roomId, targetRoomId: target.roomId,
+          targetProtected: protectedTarget, protectedPlayerIds: protectedPlayers } })
+      return { tx: undefined, reason: 'protected_level' }
+    }
     if (this.transactionsForPlayer(plan.playerIds).length) return { tx: undefined, reason: 'tx_active_for_player' }
     if (this.roomBusy(source.roomId, now)) return { tx: undefined, reason: 'busy_source' }
     if (this.roomBusy(target.roomId, now)) return { tx: undefined, reason: 'busy_target' }
@@ -406,7 +443,7 @@ export class MoveCoordinator {
       signal,
       true
     )
-    if (!tx) throw new Error(reason === 'bond_incomplete' ? 'move rejected: planned players are hard-bonded to someone outside the plan' : 'target capacity or source/target is busy')
+    if (!tx) throw new Error(reason === 'bond_incomplete' ? 'move rejected: planned players are hard-bonded to someone outside the plan' : reason === 'protected_level' ? 'move rejected: protected level is quarantined' : 'target capacity or source/target is busy')
     if (tx.status === 'failed' && signal.aborted) throw new Error('move aborted')
     return tx
   }

@@ -1,6 +1,7 @@
 import type { NodeHealth } from './NodeRegistry.js'
 import type { PlayerId, Region } from '../types/branded.js'
 import type { RoomSnapshot } from '../types/contracts.js'
+import type { RoomLevelFacts } from './RoomCache.js'
 export interface RoomRequestContext {
   playerId: PlayerId
   region?: Region | undefined
@@ -11,6 +12,7 @@ export interface RoomSelection {
   room: RoomSnapshot
   score: number
   reason: string
+  levelTier: number
 }
 export interface PolicyEngineOptions {
   maxPlayersPerRoom: number
@@ -35,11 +37,11 @@ export class PolicyEngine {
     rooms: RoomSnapshot[],
     nodeHealth: Map<string, NodeHealth>,
     effectivePlayersOf: (room: RoomSnapshot) => number = room => room.players,
-    levelsOf: (room: RoomSnapshot) => ReadonlySet<number> = () =>
-      new Set<number>(),
+    levelFactsOf: (room: RoomSnapshot) => RoomLevelFacts = () => EMPTY_LEVEL_FACTS,
     isCandidate: (room: RoomSnapshot) => boolean = () => true
   ): RoomSelection | undefined {
     let best: RoomSelection | undefined
+    let bestTier = Number.POSITIVE_INFINITY
     for (const room of rooms) {
       if (!isCandidate(room)) continue
       const effectivePlayers = effectivePlayersOf(room)
@@ -61,9 +63,15 @@ export class PolicyEngine {
           ? this.options.sameRegionBonus
           : 0
       const loadPenalty = health.load * this.options.loadPenaltyWeight
-      const roomLevels = levelsOf(room)
-      if (!this.levelAllowed(context.level, roomLevels)) continue
-      const levelScore = this.levelScore(context.level, roomLevels)
+      const facts = levelFactsOf(room)
+      const levelTier = this.levelTier(context.level, facts, room)
+      if (levelTier === undefined) continue
+      if (levelTier > bestTier) continue
+      if (levelTier < bestTier) {
+        bestTier = levelTier
+        best = undefined
+      }
+      const levelScore = this.levelScore(context.level, facts.levels)
       const score =
         100 -
         fillDistance * 8 -
@@ -72,24 +80,43 @@ export class PolicyEngine {
         loadPenalty +
         levelScore
       if (!best || score > best.score) {
-        best = { room, score, reason: 'highest policy score' }
+        best = { room, score, reason: 'highest policy score', levelTier }
       }
     }
     return best
   }
-  private levelAllowed (
+  public get hasProtectedLevels (): boolean {
+    return this.protectedLevels.size > 0
+  }
+  public isProtectedLevel (level: number | undefined): boolean {
+    return level !== undefined && this.protectedLevels.has(level)
+  }
+  public allowsLevel (
     level: number | undefined,
-    roomLevels: ReadonlySet<number>
+    facts: RoomLevelFacts,
+    room: RoomSnapshot
   ): boolean {
-    if (this.protectedLevels.size === 0) return true
+    return this.levelTier(level, facts, room) !== undefined
+  }
+  
+  private levelTier (
+    level: number | undefined,
+    facts: RoomLevelFacts,
+    room: RoomSnapshot
+  ): number | undefined {
+    if (this.protectedLevels.size === 0) return 0
     if (level !== undefined && this.protectedLevels.has(level)) {
-      if (roomLevels.size === 0) return true
-      return roomLevels.size === 1 && roomLevels.has(level)
+      if (room.players === 0 && facts.tracked === 0) return 0
+      if (facts.unknown > 0 || facts.tracked < room.players) return undefined
+      for (const roomLevel of facts.levels) {
+        if (this.protectedLevels.has(roomLevel)) return undefined
+      }
+      return facts.levels.size > 0 ? 1 : undefined
     }
-    for (const roomLevel of roomLevels) {
-      if (this.protectedLevels.has(roomLevel)) return false
+    for (const roomLevel of facts.levels) {
+      if (this.protectedLevels.has(roomLevel)) return undefined
     }
-    return true
+    return 0
   }
   private levelScore (
     level: number | undefined,
@@ -103,4 +130,9 @@ export class PolicyEngine {
       ? this.options.sameLevelBonus
       : -this.options.wrongLevelPenalty
   }
+}
+const EMPTY_LEVEL_FACTS: RoomLevelFacts = {
+  levels: new Set<number>(),
+  unknown: 0,
+  tracked: 0
 }

@@ -1,9 +1,11 @@
 import type { PlayerId, RoomId } from '../types/branded.js'
 import type { RoomSnapshot } from '../types/contracts.js'
+import type { RoomLevelFacts } from './RoomCache.js'
 
 interface ReservationHold {
   roomId: RoomId
   playerId: PlayerId
+  level?: number | undefined
   expiresAt: number
   acknowledged: boolean
   timeout: NodeJS.Timeout
@@ -28,13 +30,13 @@ export class ReservationTracker {
     return Math.max(0, room.capacity - this.effectivePlayers(room))
   }
 
-  /** A tentative hold prevents concurrent overbooking; it is not an assignment. */
-  public tryAcquire (room: RoomSnapshot, playerId: PlayerId): boolean {
+  public tryAcquire (room: RoomSnapshot, playerId: PlayerId, level?: number): boolean {
     if (this.stopped || this.holdFor(playerId)) return false
     if (this.availableSlots(room) <= 0) return false
     const hold: ReservationHold = {
       roomId: room.roomId,
       playerId,
+      ...(level !== undefined && level > 0 ? { level } : {}),
       expiresAt: Date.now() + this.options.ttlMs,
       acknowledged: false,
       timeout: undefined as unknown as NodeJS.Timeout
@@ -104,6 +106,23 @@ export class ReservationTracker {
   public count (roomId: RoomId): number {
     for (const playerId of this.playersByRoom.get(roomId) ?? []) this.holdFor(playerId)
     return this.playersByRoom.get(roomId)?.size ?? 0
+  }
+
+  public levelFacts (roomId: RoomId, exclude?: PlayerId): RoomLevelFacts {
+    const facts: RoomLevelFacts = {
+      levels: new Set<number>(),
+      unknown: 0,
+      tracked: 0
+    }
+    for (const playerId of this.playersByRoom.get(roomId) ?? []) {
+      if (exclude !== undefined && playerId === exclude) continue
+      const hold = this.holdFor(playerId)
+      if (!hold) continue
+      facts.tracked += 1
+      if (hold.level === undefined) facts.unknown += 1
+      else facts.levels.add(hold.level)
+    }
+    return facts
   }
 
   public stop (): void {

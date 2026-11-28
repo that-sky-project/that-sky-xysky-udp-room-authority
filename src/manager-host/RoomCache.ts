@@ -30,6 +30,11 @@ export interface CandidateRoomQuery {
   limit: number
   filter?: ((room: RoomSnapshot) => boolean) | undefined
 }
+export interface RoomLevelFacts {
+  levels: Set<number>
+  unknown: number
+  tracked: number
+}
 export class RoomCache {
   private static readonly ALL_REGIONS = '__all__'
   private static readonly PLAYER_LEAVE_GRACE_MS = 5_000
@@ -256,12 +261,24 @@ export class RoomCache {
   }
   public levelsByRoom (now = Date.now()): Map<RoomId, Set<number>> {
     const result = new Map<RoomId, Set<number>>()
+    for (const [roomId, facts] of this.levelFactsByRoom(now)) {
+      if (facts.levels.size > 0) result.set(roomId, facts.levels)
+    }
+    return result
+  }
+  public levelFactsByRoom (now = Date.now()): Map<RoomId, RoomLevelFacts> {
+    const result = new Map<RoomId, RoomLevelFacts>()
     for (const location of this.playerLocations.values()) {
-      if (location.level === undefined) continue
       if (this.isDeparted(location, now)) continue
-      const levels = result.get(location.roomId) ?? new Set<number>()
-      levels.add(location.level)
-      result.set(location.roomId, levels)
+      const facts = result.get(location.roomId) ?? {
+        levels: new Set<number>(),
+        unknown: 0,
+        tracked: 0
+      }
+      facts.tracked += 1
+      if (location.level === undefined) facts.unknown += 1
+      else facts.levels.add(location.level)
+      result.set(location.roomId, facts)
     }
     return result
   }

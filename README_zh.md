@@ -151,7 +151,7 @@ debug:
 | `move.transaction_timeout_ms` | `15000` | 迁移事务停滞多久后中止 |
 | `move.level_change_cooldown_ms` | `6000` | 玩家切图后的沉降窗口；窗口内该玩家不计入 level 分组、也不参与迁移决策 |
 | `move.join_settle_ms` | `4000` | 玩家刚加入房间（好友传送、跨房迁移）后的沉降窗口 |
-| `move.protected_levels` | `[]` | 受保护的地图 level id：有玩家在该 level 时，房间不迁移、不合并；分配时也不会把其他 level 放进该房间；若被其他 level 混入，则把混入的 level 拆出去（永不移动受保护玩家） |
+| `move.protected_levels` | `[]` | 受保护的地图 level id：`/allocate` 按三档分配——① 优先**真正空的房间**（有任何在场者、level 未知的在场者、在途分配预留或在途迁移预留都不算空，也不复用“已知房间”，并以节点 `room.reserve` ack 的 `physicalPlayers`/`reservedSlots` 为准）；② 没有空房时允许降级到**混有其他 level** 的房间，但绝不与任何受保护 level 的玩家同房（含同 level、含 level 未知的占用，降级目标必须全部 level 已知且都不是受保护 level）；③ 两者都没有则返回 `NO_CAPACITY`。受保护玩家不走 `/allocate` 聚合，聚在一起只依赖客户端 `player.join`/传送；受保护玩家永不被任何迁移搬动；受保护房间不能作为合并/再平衡/手动迁移的目标，也不能作为普通合并的来源（只允许把混入的其他 level 拆出去）；其他 level（含未知 level）不会被分配进受保护房间；所有迁移在计划开始前、prepare 之后和提交前都会重新校验受保护约束 |
 | `debug.api_token` | `""` | `/debug/*` 的 token；留空则不校验 |
 | `debug.log_buffer_size` | `2000` | `GET /debug/logs` 使用的内存事件环形缓冲区大小 |
 

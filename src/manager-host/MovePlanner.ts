@@ -218,13 +218,11 @@ export class MovePlanner {
       const sourceRoom = roomIndex.get(source.roomId)
       const roomPlayers = byRoom.get(source.roomId) ?? []
       if (!sourceRoom || roomPlayers.length > 8 || context.isCandidateRoom?.(sourceRoom, 'source', now) === false) continue
-      if (this.hasProtected(roomPlayers)) continue
+      const bondRoster = context.physicalPlayersOf?.(source.roomId) ?? roomPlayers
+      if (this.hasProtected(bondRoster)) continue
       // Only stale telemetry freezes a room: unsettled visitors (join/level
       // cooldown, MOVING) must never block planning for the settled core.
       if (this.hasStaleTelemetry(roomPlayers, now)) continue
-      // Bonds are validated against the full physical source roster, so a
-      // bonded peer on cooldown, on another level or MOVING blocks singletons.
-      const bondRoster = context.physicalPlayersOf?.(source.roomId) ?? roomPlayers
       const sourcePlayers = roomPlayers.filter(
         p =>
           this.isSettled(p, now) &&
@@ -311,10 +309,11 @@ export class MovePlanner {
         if (!room || context.isCandidateRoom?.(room, 'target', now) === false ||
             room.capacity - (context.effectivePlayersOf?.(room) ?? room.players) <= 0) return false
         const targetPlayers = byRoom.get(room.roomId) ?? []
-        if (this.hasProtected(targetPlayers)) return false
+        const physical = context.physicalPlayersOf?.(room.roomId) ?? targetPlayers
+        if (this.hasProtected(physical)) return false
         if (targetPlayers.some(player => !this.isSettled(player, now)))
           return false
-        return targetPlayers.every(player => player.levelId === levelId)
+        return physical.every(player => player.levelId === levelId)
       })
   }
   private groupByLevel (

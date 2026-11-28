@@ -111,7 +111,7 @@ move:
   # levels are moved out to a clean same-level or empty room; players on a
   # protected level are never moved. Protection is level-based, so it ends by
   # itself once the last protected occupant changes map or leaves.
-  protected_levels: [ 3905084854 ]
+  protected_levels: [ 3905084854, 1274288158 ]
 
 # ---------------------------------------------------------------------------
 # Debug HTTP endpoints (/debug/allnode, /debug/move).
