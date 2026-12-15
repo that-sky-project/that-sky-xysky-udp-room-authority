@@ -33,6 +33,9 @@ import { ResultCode } from '@that-sky/qwd-protocol'
  *      in-flight command into a timeout.
  */
 
+/** How long the drain may take before the process is forced out. */
+const SHUTDOWN_TIMEOUT_MS = 15_000
+
 const configPath = (): string => {
   // First non-flag argument is a YAML path; the manager otherwise reads
   // config.yml from the working directory.
@@ -188,18 +191,33 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
     // normal exit does not leave a signal handler holding the process open.
     yield* awaitSignal()
 
-    // Cleanup runs in reverse order of construction: stop periodic work, then
-    // admission, then in-flight commands, then sockets.
-    yield* Fiber.interrupt(planning)
-    yield* Fiber.interrupt(housekeeping)
-    yield* Effect.logInfo('shutting down: draining nodes and closing listeners')
-    yield* runtime.stop
-    yield* endpoints.stop()
-    yield* holds.stop()
-    yield* pending.close(
-      new CommandError({
-        message: 'manager is shutting down',
-        code: ResultCode.NODE_UNAVAILABLE,
+    // Only the drain is bounded: the service itself must run indefinitely, so a
+    // deadline applied to the whole workflow would kill a healthy process.
+    yield* Effect.gen(function* () {
+      // Cleanup runs in reverse order of construction: stop periodic work, then
+      // admission, then in-flight commands, then sockets.
+      yield* Fiber.interrupt(planning)
+      yield* Fiber.interrupt(housekeeping)
+      yield* Effect.logInfo('shutting down: draining nodes and closing listeners')
+      yield* runtime.stop
+      yield* endpoints.stop()
+      yield* holds.stop()
+      yield* pending.close(
+        new CommandError({
+          message: 'manager is shutting down',
+          code: ResultCode.NODE_UNAVAILABLE,
+        }),
+      )
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: SHUTDOWN_TIMEOUT_MS,
+        orElse: () =>
+          Effect.sync(() => {
+            writeDiagnosticSync('shutdown deadline exceeded; forcing exit', {
+              deadlineMs: SHUTDOWN_TIMEOUT_MS,
+            })
+            process.exit(2)
+          }),
       }),
     )
     yield* Effect.logInfo('stopped')
@@ -236,14 +254,6 @@ export const run = async (): Promise<number> => {
 
   const exit = await Effect.runPromiseExit(
     main().pipe(
-      Effect.timeoutOrElse({
-        duration: 15_000,
-        orElse: () =>
-          Effect.sync(() => {
-            writeDiagnosticSync('shutdown deadline exceeded; forcing exit', { deadlineMs: 15_000 })
-            process.exit(2)
-          }),
-      }),
       Effect.catch((error: ConfigError | CommandError) =>
         Effect.sync(() => {
           writeDiagnosticSync(`manager failed: ${error.message}`, { tag: error._tag }, error)
