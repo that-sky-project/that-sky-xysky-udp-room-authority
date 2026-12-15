@@ -1,214 +1,145 @@
 # Hermes Room Manager (QWD)
 
-English | [中文](README_zh.md)
+[English] | [中文](README_zh.md)
 
-**Hermes** is the central room-orchestration manager — referred to as **QWD** (Room Authority /
-Room Manager) across the XYSky ecosystem. It coordinates a fleet of
-[XYSKY UDP](https://github.com/that-sky-project/that-sky-xysky-udp-team/blob/main/README.md) room nodes: it allocates players to rooms,
-maintains a live view of the fleet, and autonomously migrates players between rooms to
-consolidate and balance activity.
+Centralised room orchestration manager for the XYSKY UDP room-node cluster: it
+allocates players to rooms, keeps a live view of the cluster, and migrates
+players between rooms to merge and balance activity.
 
-It is a single-process Node.js / TypeScript service. All authoritative runtime state is kept
-**in memory** (there is no database in the live path).
+Single-process Node.js / TypeScript service. All authoritative state lives in
+memory; there is no database.
 
-> Independent community project; not affiliated with or endorsed by thatgamecompany.
+> Independent community project, not affiliated with thatgamecompany.
 
-## Role & Architecture
+## Role
 
-QWD never handles UDP game packets. It is a **control plane**: gameplay runs over UDP directly
-between clients and the room nodes, and QWD only decides *which* node a client should use.
+QWD handles no UDP game traffic. It is the **control plane**: game data flows
+directly between clients and room nodes over UDP, and QWD only decides which
+node a client *should* use.
 
-A single HTTP server exposes **two transports**:
-
-- **WebSocket control channel** (path `/`) — room nodes connect here and stay connected. Nodes
-  *push* events up (room lifecycle, player join/leave, heartbeats, telemetry) and QWD *sends*
-  commands down (`room.reserve`, `player.redirect`, `move.prepare` / `move.commit` /
-  `move.cancel`, `room.destroy`, `node.drain`). Every command is request/response with an ack.
-- **HTTP JSON API** — called by XYSky / matchmakers and operators:
-  - `POST /allocate` — ask for a room; returns `{ roomId, nodeId, udpHost, udpPort, expiresAt }`.
-  - `GET /moves`, `GET /activity` — fleet introspection.
-  - `GET /players/:id/room` — player lookup.
-  - `POST /telemetry` — HTTP fallback for node events.
-  - `POST /debug/move`, `GET /debug/allnode` — token-gated operator tools.
-
-Authority is split: **nodes are authoritative** over room existence, occupancy, and player
-presence; **QWD is authoritative** over allocation and migration decisions.
-
-```text
-XYSky / matchmaker ──HTTP(S) /allocate──▶ QWD ◀──WebSocket──▶ XYSKY UDP nodes ──UDP──▶ clients
 ```
+XYSky / matching ──HTTP(S) /allocate──▶ QWD ◀──WebSocket──▶ XYSKY UDP nodes ──UDP──▶ clients
+```
+
+- **HTTP JSON API** for XYSky / matching services and operations.
+- **WebSocket control channel** (path `/`) held open by room nodes.
+
+Nodes are authoritative about room existence, occupancy and player presence;
+QWD is authoritative about allocation and migration decisions.
+
+The protocol lives in its own repository, [`that-sky-qwd-protocol`](../../that-sky-qwd-protocol)
+(`@that-sky/qwd-protocol`). Manager and nodes import the same schemas, result
+codes and event/command definitions.
 
 ## Requirements
 
-- Node.js 22 or newer
+- Node.js 22+
 - npm
 
-## Install, Build, Run
-
-The project is TypeScript and compiles to `dist/`.
+## Build and run
 
 ```bash
 npm install
-npm run build
-npm start          # runs dist/runtime/main.js
+npm run build      # tsc → dist/
+npm start          # node dist/main.js
 ```
 
-For development, `npm run dev` compiles once and watches the emitted JavaScript.
-Rebuild after TypeScript changes; the watcher does not compile TypeScript for you.
-
-```bash
-npm run dev
-```
-
-Type-check only (no emit): `npm run typecheck`.
-
-### Supported scope
-
-QWD and the UDP nodes now implement ordinary **eight-player rooms only**.
-The thousand-player audience system, seats, silhouettes, performances, live
-broadcasts, audience reactions and audience-wide chat have been removed. There
-is no feature toggle or seat-free replacement. `POST /reserve` and
-`POST /audience/chat-global` return the normal route-not-found response.
-
-`room.reserve` still reserves ordinary room capacity for allocation and
-migration. It is unrelated to the removed activity reservation. An unchanged
-account backend may fall back after `/reserve` fails; that fallback is not a
-successful activity reservation or a guarantee of client UI behavior.
-
-### Cluster simulation
-
-`scripts/simulate-merge.mjs` drives the compiled `MoveCoordinator` against an in-memory
-cluster (one room per node, telemetry every 2.1s, node commands auto-acked). It shows
-whether same-level rooms merge, which room is chosen, and how the level-change settling
-window delays a merge — without a live cluster. Run `npm run build` first.
-
-```bash
-node scripts/simulate-merge.mjs                # four lone players across three levels
-node scripts/simulate-merge.mjs isolated       # one room per level: nothing to merge
-node scripts/simulate-merge.mjs cooldown       # a level change just happened
-node scripts/simulate-merge.mjs offline        # a same-level peer node is unreachable
-node scripts/simulate-merge.mjs snapshot seconds=120
-```
+`npm run dev` watches `dist/main.js` (rebuild after editing sources).
+Type-check only: `npm run typecheck`. Tests: `npm test`.
 
 ## Configuration
 
-All configuration lives in **`config.yml`** (loaded from the working directory). The manager
-reads **no environment variables** — `config.yml` is the single source of configuration.
+Everything lives in `config.yml` (loaded from the working directory). No
+environment variables are read, and an unknown key fails startup. The file is
+validated once by Effect Schema; key names match `src/config/config.ts`
+(camelCase).
 
-```yaml
-host: 0.0.0.0
-port: 1131
-allocate_path: /allocate
+**Room capacity is not a setting.** A room holds eight players because that is
+the game; the protocol schema narrows capacity to the literal `8` and a single
+move carries at most seven.
 
-logging:
-  level: info
-  pretty: true # false emits structured JSON
+See `config.yml` for the full annotated sample.
 
-rooms:
-  max_rooms: 100000
-  candidate_room_limit: 256
-  stale_room_ms: 120000
-  max_players_per_room: 8
+`move.protectedLevels` lists level ids whose rooms are quarantined: players on
+those levels are never moved, the room is never a target, and any other level in
+it is moved out.
 
-nodes:
-  stale_ms: 10000
-  backpressure_limit_bytes: 8388608
-  circuit_open_ms: 5000
-  circuit_failure_threshold: 5
+## HTTP endpoints
 
-assignment:
-  ttl_ms: 30000
-  reservation_shadow_ttl_ms: 10000
+**Every endpoint requires authentication**, including `/healthz` and `/metrics`.
+Supply the token as `Authorization: Bearer <token>` or `x-api-token: <token>`.
+Authentication runs before routing, so an unknown path also answers 401 and does
+not reveal whether it exists.
 
-commands:
-  timeout_ms: 3000
-  max_pending: 100000
+Responses share one shape: `{ code, data }`, where `code` is a result code from
+`@that-sky/qwd-protocol` and the HTTP status is derived from it. Allocation is
+the one exception: it always answers 200 with the code in the body, because
+that is the contract existing callers speak.
 
-move:
-  budget_per_cycle: 8
-  confirmation_cycles: 2
-  transaction_timeout_ms: 15000
-  level_change_cooldown_ms: 6000
-  join_settle_ms: 4000
+| Method and path | Purpose |
+| --- | --- |
+| `POST /allocate` | `{ playerId, region?, level? }` → `{ roomId, nodeId, udpHost, udpPort, expiresAt }` |
+| `GET /players/:playerId/room` | Player's room and UDP address; 404 when unknown |
+| `POST /players/rooms` | Batch lookup `{ playerIds: string[] }` → `{ rooms: { [id]: RoomLookup \| null } }` |
+| `GET /healthz` | Healthy node count, room count, uptime |
+| `GET /metrics` | Prometheus text format |
+| `GET /debug/logs` | In-memory event history; `limit`/`since`/`category`/`roomId`/`playerId` |
+| `GET /debug/cluster` | Cluster snapshot; `?summary=1` returns totals only |
 
-debug:
-  api_token: ""
-  log_buffer_size: 2000
+## WebSocket control channel
+
+Nodes connect to `ws(s)://<host>:<port>/?v=1&node=<id>`. **The upgrade is
+authenticated too**: a refused request gets a raw HTTP 401 before any WebSocket
+state exists.
+
+`node` must match `[A-Za-z0-9._-]{1,128}`; when absent the manager generates
+`connection-<n>`; a malformed value is refused rather than repaired. Reconnecting
+with the same id keeps the node's rooms during the grace window.
+
+- **Node → manager**: `{ v: 1, event: {...} }` with the event tag inside.
+  `{ v: 1, event: "tag", ...data }` and the older `{ v, event: "tag", data: {...} }`
+  form are accepted as well.
+- **Manager → node**: `{ v: 1, id, cmd: {...} }`. `id` is a positive integer the
+  node echoes in its ack; a live id is never reused.
+- **Ack**: `{ v: 1, id, code, message?, data? }`. An ack is accepted only from
+  the node the command was addressed to.
+
+Field-level definitions are in `@that-sky/qwd-protocol`'s `src/control-plane.ts`.
+
+## Layout
+
+```
+src/
+  main.ts                process entry: wiring, signals, graceful shutdown
+  config/                Effect Schema config and loader
+  logging/               structured logging (sync writes, redaction, fatal path)
+  metrics/               Prometheus registry
+  domain/                room store, occupancy, observation generation, telemetry acceptance
+  allocation/            selection policy, holds, endpoint resolution, orchestration
+  move/                  activity model, planner, move transaction
+  node/                  node registry and admission, correlation, writer, WS gateway, events
+  http/                  auth, debug log, Hono routes
+  runtime/               HTTP + WS server and wire frame parsing
+test/                    vitest unit and end-to-end suites
 ```
 
-| Key | Default | Description |
-| --- | --- | --- |
-| `host` / `port` | `0.0.0.0` / `1131` | HTTP + WebSocket listen address |
-| `allocate_path` | `/allocate` | HTTP path for room allocation |
-| `logging.level` | `info` | `fatal`, `error`, `warn`, `info`, `debug`, `trace`, or `silent` |
-| `logging.pretty` | `true` | Human-readable Pino formatting; `false` emits JSON; ANSI colors are not forced when redirected |
-| `rooms.max_rooms` | `100000` | Room snapshot cache capacity |
-| `rooms.candidate_room_limit` | `256` | Max rooms scanned per allocation |
-| `rooms.stale_room_ms` | `120000` | Drop a room snapshot after this idle time |
-| `rooms.max_players_per_room` | `8` | Hard per-room cap |
-| `rooms.unknown_level_penalty` | `50` | Score penalty for placing a player with an unknown level into a room that already has one |
-| `nodes.stale_ms` | `10000` | Node considered unhealthy after this idle time |
-| `nodes.backpressure_limit_bytes` | `8388608` | Pause sends above this WS buffer size |
-| `nodes.circuit_open_ms` | `5000` | Circuit-open duration after tripping |
-| `nodes.circuit_failure_threshold` | `5` | Consecutive failures that trip the circuit |
-| `assignment.ttl_ms` | `30000` | Lifetime of a returned room assignment |
-| `assignment.reservation_shadow_ttl_ms` | `10000` | Local shadow-hold lifetime |
-| `commands.timeout_ms` | `3000` | Node command ack timeout |
-| `commands.max_pending` | `100000` | Max outstanding commands |
-| `move.budget_per_cycle` | `8` | Max moves started per planning cycle |
-| `move.confirmation_cycles` | `2` | Consecutive cycles a room's roster/level signature must stay unchanged before it may be a move source or target |
-| `move.cluster_split_penalty` | `0.05` | Extra gain penalty per spatial-cluster mate a partial migration leaves behind |
-| `move.transaction_timeout_ms` | `15000` | Abort a stalled move transaction after this |
-| `move.level_change_cooldown_ms` | `6000` | Per-player settling window after a level change; the player is excluded from level grouping and migration decisions during it |
-| `move.join_settle_ms` | `4000` | Per-player settling window after joining a room (friend-join teleport, cross-room move) |
-| `move.protected_levels` | `[]` | Level ids whose room is quarantined: `/allocate` follows three tiers — (1) prefer a **genuinely empty room** (any occupant, an occupant with an unknown level, an in-flight allocation hold or an in-flight migration hold makes the room non-empty; a known/previous room is never reused; the node's `room.reserve` ACK `physicalPlayers`/`reservedSlots` is the final word); (2) with no empty room, degrade to a room that holds **other (non-protected) levels** — never to a room with any protected-level occupant, never to a room whose occupants are not all provably on other levels; (3) otherwise `NO_CAPACITY`. Protected players never aggregate through `/allocate` — they end up together only through the client's `player.join`/teleport flow; a protected player is never moved by any migration; a protected room is never a merge/rebalance/manual-move target and never a normal merge source (only the isolation pass may move *other* levels out of it); other levels (including unknown ones) are never allocated into a protected room; every migration re-checks the quarantine before planning, after prepare and before commit |
-| `debug.api_token` | `""` | Token for `/debug/*`; empty disables the check |
-| `debug.log_buffer_size` | `2000` | In-memory event history behind `GET /debug/logs` |
+Design notes:
 
-### Debug endpoints
+- Services are Effect workflows (dependency injection, structured concurrency,
+  typed errors, timeouts and retries), executed only at the `runtime`/`main`
+  boundary.
+- One `Ref` holds every room and player location, so an accepted event is
+  applied atomically and readers never see a half-updated room.
+- Each rule has one implementation: occupancy, generation ordering and reservation
+  accounting each live in exactly one place.
+- Capacity accounting: physical players + outstanding allocation holds +
+  outstanding move reservations ≤ 8.
 
-`GET /debug/logs`, `GET /debug/allnode` and `POST /debug/move` accept an optional
-`debug.api_token`. When a token is configured, send it as the `x-debug-token` header or an
-`Authorization: Bearer <token>` header; when it is empty the check is disabled.
+## Current scope
 
-`GET /debug/logs` returns the recent structured event history (in-memory ring buffer, lost on
-restart): room moves/merges/splits, level isolation and consolidation, allocations, room and
-player lifecycle, outbound node commands with their acks, and telemetry desync events.
+Ordinary **eight-player rooms** only. The thousand-player audience and event
+seating subsystems have been removed and have no re-enable switch.
 
-Query parameters:
-
-- `limit` — newest N entries (default 200, max 1000)
-- `since` — only entries with `id` greater than this; poll with the returned `nextSince`
-- `category` — `move`, `level`, `room`, `player`, `node`, `telemetry`, `allocation`
-- `roomId` / `playerId` — filter by room or by player
-
-```bash
-curl -s localhost:1131/debug/logs | jq -r '.data.entries[] | "\(.at) \(.event) \(.message)"'
-curl -s 'localhost:1131/debug/logs?category=move&limit=50'
-curl -s 'localhost:1131/debug/logs?roomId=10000001'
-```
-
-The response is `{ code, data: { entries, nextSince, oldestId, newestId, buffered, capacity,
-truncated } }`. `truncated: true` means `since` predates the buffer, so part of the requested
-window is already gone.
-
-## Connecting XYSky and nodes
-
-Two distinct addresses are involved when running QWD:
-
-- **XYSky → QWD:** XYSky's `udp.uri` must be QWD's HTTP(S) `/allocate` URL,
-  e.g. `https://thatroom.example.cn/allocate`.
-- **Node → QWD:** each XYSKY UDP node's `qwd.url` must be QWD's **WebSocket** URL,
-  e.g. `wss://thatroom.example.cc`.
-
-Nodes register their `public_uri` on connect; QWD hands that address back to clients via
-`/allocate`. Terminate TLS / route the WebSocket upgrade (path `/`) at your reverse proxy as
-needed.
-
-A node may add a stable identity to the upgrade URL (`?v=1&node=<id>`). QWD reuses that id
-across reconnects, so a short socket drop restores the node's rooms within the grace window
-instead of reaping them. Nodes that omit it get a per-connection id.
-
-## License
+## Licence
 
 [GNU General Public License v3.0](LICENSE).
