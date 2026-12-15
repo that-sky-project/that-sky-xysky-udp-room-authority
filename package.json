@@ -17,11 +17,9 @@
     "format": "biome check --write ."
   },
   "dependencies": {
-    "@that-sky/qwd-protocol": "file:../../../that-sky-qwd-protocol",
+    "@that-sky/qwd-protocol": "file:../../that-sky-qwd-protocol",
     "effect": "^4.2.1",
     "hono": "^4.13.27",
-    "pino": "^10.4.0",
-    "pino-pretty": "^13.2.0",
     "ws": "^8.21.3",
     "yaml": "^2.8.1"
   },
