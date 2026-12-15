@@ -374,7 +374,9 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
                   ? 'level-consolidation'
                   : input.reason === 'low_activity_merge'
                     ? 'merge'
-                    : 'capacity-rebalance',
+                    : input.reason === 'manual'
+                      ? 'manual'
+                      : 'capacity-rebalance',
               expiresAt: deliveryDeadline,
               expectedParticipants: participants,
             },

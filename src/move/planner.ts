@@ -34,6 +34,8 @@ export type MoveReason =
   | 'level_consolidation'
   | 'low_activity_merge'
   | 'player_rebalance'
+  /** Operator-initiated move, not produced by the planner. */
+  | 'manual'
 
 export interface PlannerOptions {
   /** Same-level players within this distance travel together. */

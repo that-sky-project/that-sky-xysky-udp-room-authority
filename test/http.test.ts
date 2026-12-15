@@ -69,6 +69,7 @@ const build = async (over: { token?: string; shuttingDown?: boolean } = {}) => {
     metrics: deps.metrics,
     endpoints: deps.endpoints,
     debugLog: deps.debugLog,
+    moves: {} as never,
     isShuttingDown: () => over.shuttingDown ?? false,
   }
 

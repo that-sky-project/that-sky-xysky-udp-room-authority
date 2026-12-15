@@ -91,7 +91,7 @@ const start = async (): Promise<Wiring> =>
         pending,
         debugLog,
         auth,
-        http: { allocation, rooms, telemetry, nodes, metrics, endpoints, debugLog },
+        http: { allocation, rooms, telemetry, nodes, metrics, endpoints, debugLog, moves },
       })
       yield* runtime.start
       const bound = yield* runtime.address

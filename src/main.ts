@@ -17,6 +17,7 @@ import { makeAllocation } from './allocation/allocation.js'
 import { makeEventApplier } from './node/event-applier.js'
 import { makeNodeGateway } from './node/node-gateway.js'
 import { makeMoves } from './move/moves.js'
+import { makeMoveScheduler } from './move/scheduler.js'
 import { ResultCode } from '@that-sky/qwd-protocol'
 
 /**
@@ -82,6 +83,28 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
       },
       { rooms, nodes, commands, endpoints, debugLog, metrics },
     )
+    const scheduler = yield* makeMoveScheduler(
+      {
+        planner: {
+          clusterRadius: config.move.clusterRadius,
+          distanceRadius: config.move.distanceRadius,
+          mergePressureThreshold: config.move.mergePressureThreshold,
+          minimumGain: config.move.minimumGain,
+          clusterSplitPenalty: config.move.clusterSplitPenalty,
+          levelChangeCooldownMs: config.move.levelChangeCooldownMs,
+          joinSettleMs: config.move.joinSettleMs,
+          isolationMinPlayers: config.move.levelIsolationMinLevelPlayers,
+          isolationMinAdvantage: 0,
+          sparseRoomThreshold: config.move.levelIsolationSparseRoomThreshold,
+          protectedLevels: new Set(config.move.protectedLevels),
+        },
+        confirmationCycles: config.move.confirmationCycles,
+        budgetPerCycle: config.move.budgetPerCycle,
+        maxAttemptsPerCycle: config.move.maxAttempts,
+        maxCycleMs: config.move.maxCycleMs,
+      },
+      { rooms, telemetry, moves, debugLog },
+    )
     const allocation = yield* makeAllocation(
       {
         candidateRoomLimit: config.rooms.candidateRoomLimit,
@@ -115,7 +138,7 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
       pending,
       debugLog,
       auth,
-      http: { allocation, rooms, telemetry, nodes, metrics, endpoints, debugLog },
+      http: { allocation, rooms, telemetry, nodes, metrics, endpoints, debugLog, moves },
     })
 
     yield* runtime.start
@@ -151,12 +174,21 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
     )
     const housekeeping = yield* Effect.forkChild(housekeepingLoop)
 
+    // Planning runs in its own loop so a move waiting for arrival cannot delay
+    // housekeeping. Overlapping ticks are coalesced inside the scheduler.
+    const schedulerLoop = Effect.repeat(
+      scheduler.runCycle(Date.now()),
+      Schedule.spaced('2 seconds'),
+    )
+    const planning = yield* Effect.forkChild(schedulerLoop)
+
     // Wait for a termination signal. The listener is removed by the scope, so a
     // normal exit does not leave a signal handler holding the process open.
     yield* awaitSignal()
 
     // Cleanup runs in reverse order of construction: stop periodic work, then
     // admission, then in-flight commands, then sockets.
+    yield* Fiber.interrupt(planning)
     yield* Fiber.interrupt(housekeeping)
     yield* Effect.logInfo('shutting down: draining nodes and closing listeners')
     yield* runtime.stop

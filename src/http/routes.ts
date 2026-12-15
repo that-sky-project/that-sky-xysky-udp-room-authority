@@ -18,6 +18,7 @@ import type { NodeRegistryShape } from '../node/node-registry.js'
 import type { MetricsShape } from '../metrics/metrics.js'
 import type { EndpointResolverShape } from '../allocation/endpoint-resolver.js'
 import type { DebugLogShape } from './debug-log.js'
+import type { MovesShape } from '../move/moves.js'
 
 /**
  * HTTP surface.
@@ -43,6 +44,7 @@ export interface HttpDeps {
   readonly metrics: MetricsShape
   readonly endpoints: EndpointResolverShape
   readonly debugLog: DebugLogShape
+  readonly moves: MovesShape
   readonly isShuttingDown: () => boolean
 }
 
@@ -339,6 +341,34 @@ export const createHttpApp = (deps: HttpDeps): Hono => {
       })
     }
     return context.json({ code: ResultCode.OK, data: { summary: totals, nodes: detail } })
+  })
+
+  /** Operator-initiated move. It bypasses planning and uses the same transaction. */
+  app.post('/debug/move', async (context): Promise<Response> => {
+    let payload: unknown
+    try {
+      payload = await readJson(context.req.raw, deps.config.http.maxBodyBytes)
+    } catch (error) {
+      if (error instanceof BodyTooLarge) return fail(context, ResultCode.PAYLOAD_TOO_LARGE, error.message)
+      return fail(context, ResultCode.BAD_REQUEST, 'invalid JSON body')
+    }
+    const decoded = readDebugMove(payload)
+    if (Result.isFailure(decoded)) return fail(context, ResultCode.BAD_REQUEST, decoded.failure)
+
+    const outcome = await Effect.runPromise(
+      Effect.result(
+        deps.moves.execute({
+          sourceRoomId: decoded.success.sourceRoomId,
+          targetRoomId: decoded.success.targetRoomId,
+          playerIds: decoded.success.playerIds,
+          reason: 'manual',
+        }),
+      ),
+    )
+    if (Result.isFailure(outcome)) {
+      return fail(context, outcome.failure.code, outcome.failure.message)
+    }
+    return context.json({ code: ResultCode.OK, data: outcome.success })
   })
 
   app.notFound((context) =>
