@@ -148,8 +148,15 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
           protectedLevels: options.protectedLevels,
         }
 
+        // Rooms are filtered as they are examined and the limit applies to the
+        // number *examined*, never to an unfiltered prefix: slicing first would
+        // let a handful of full or draining rooms hide every usable one behind
+        // them.
         const candidates: SelectionCandidate[] = []
-        for (const room of allRooms.slice(0, options.candidateRoomLimit)) {
+        let examined = 0
+        for (const room of allRooms) {
+          if (examined >= options.candidateRoomLimit) break
+          examined += 1
           const admitted = yield* deps.nodes.admission(room.nodeId, now)
           if (!admitted.allowed) continue
           const occupancy: Occupancy | undefined = yield* deps.rooms.occupancy(
@@ -299,6 +306,13 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
           })
           if (!taken) return yield* fail('allocated lease is no longer usable', ResultCode.STALE_PLAN)
 
+          // A successful round trip clears any earlier backoff for this room.
+          yield* Ref.update(deferrals, (value) => {
+            if (!value.has(room.roomId)) return value
+            const next = new Map(value)
+            next.delete(room.roomId)
+            return next
+          })
           return {
             roomId: room.roomId,
             nodeId: room.nodeId,

@@ -186,13 +186,18 @@ export const evaluateCandidates = (
 ): ReadonlyArray<Evaluation> => {
   const evaluations: Evaluation[] = []
   for (const candidate of candidates) {
-    if (candidate.deferred) continue
     if (candidate.occupancy.available <= 0) continue
     const tier = levelTierOf(candidate, context)
     if (tier === undefined) continue
     evaluations.push({ candidate, tier, score: scoreCandidate(candidate, context, weights) })
   }
+  // A room in backoff is still a candidate: a cluster may have exactly one room
+  // left, and refusing to consider it turns a transient node error into "no
+  // capacity". Ordering it last keeps the preferred rooms first.
   return evaluations.sort((left, right) => {
+    if (left.candidate.deferred !== right.candidate.deferred) {
+      return left.candidate.deferred ? 1 : -1
+    }
     if (left.tier !== right.tier) return left.tier - right.tier
     if (right.score !== left.score) return right.score - left.score
     // A stable final tiebreak keeps allocation deterministic across runs, which
@@ -211,9 +216,7 @@ export const selectRoom = (
   if (evaluations.length === 0) {
     const reason = candidates.every((candidate) => candidate.occupancy.available <= 0)
       ? 'all_full'
-      : candidates.every((candidate) => candidate.deferred)
-        ? 'all_deferred'
-        : 'level_blocked'
+      : 'level_blocked'
     return { kind: 'none', reason }
   }
   const best = evaluations[0]

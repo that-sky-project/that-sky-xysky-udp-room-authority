@@ -64,10 +64,14 @@ const protectedLevelIds = Schema.Array(
 
 const HttpSection = Schema.Struct({
   host: opt(Schema.String.check(Schema.isMinLength(1)), '0.0.0.0'),
+  /**
+   * Listen port. Zero asks the operating system for a free port, which is what
+   * tests and side-by-side instances need.
+   */
   port: opt(
     Schema.Number.check(
       Schema.isInt(),
-      Schema.isGreaterThanOrEqualTo(1),
+      Schema.isGreaterThanOrEqualTo(0),
       Schema.isLessThanOrEqualTo(65535),
     ),
     1131,

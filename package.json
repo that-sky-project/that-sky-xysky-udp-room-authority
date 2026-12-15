@@ -9,14 +9,16 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "dev": "node --watch --experimental-strip-types src/main.ts",
-    "start": "node --experimental-strip-types src/main.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "dev": "node --watch dist/main.js",
+    "start": "node dist/main.js",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
     "lint": "biome check .",
     "format": "biome check --write ."
   },
   "dependencies": {
+    "@hono/node-server": "^2.1.13",
     "@that-sky/qwd-protocol": "file:../../that-sky-qwd-protocol",
     "effect": "^4.2.1",
     "hono": "^4.13.27",

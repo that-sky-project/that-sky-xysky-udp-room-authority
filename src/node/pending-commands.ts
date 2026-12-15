@@ -129,11 +129,13 @@ export const makePendingCommands = (options: PendingOptions) =>
 
         const envelope = { v: 1 as const, id, cmd: { _tag: input.command, ...input.payload } }
 
-        // The write runs in its own fiber: the waiter must not depend on the
-        // transport reporting completion, and a failed write fails the waiter.
+        // The write runs detached from this waiter: the caller must not depend
+        // on the transport reporting completion, and a shutdown that interrupts
+        // the waiter must not abandon a half-written command silently. A failed
+        // write fails the waiter through the same Deferred an ack would use.
         yield* input.send(envelope).pipe(
           Effect.catch((error: CommandError) => Deferred.fail(deferred, error)),
-          Effect.forkChild,
+          Effect.forkDetach,
           Effect.asVoid,
         )
 

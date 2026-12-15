@@ -1,6 +1,11 @@
 import { Context, Effect, Layer } from 'effect'
 import { ResultCode } from '@that-sky/qwd-protocol'
-import { CommandError, PendingCommands, type Ack } from './pending-commands.js'
+import {
+  CommandError,
+  PendingCommands,
+  type Ack,
+  type PendingCommandsShape,
+} from './pending-commands.js'
 import { NodeRegistry, type NodeRegistryShape } from './node-registry.js'
 
 /**
@@ -70,11 +75,15 @@ export interface NodeCommandsShape {
 
 export class NodeCommands extends Context.Service<NodeCommands, NodeCommandsShape>()('qwd/NodeCommands') {}
 
-export const makeNodeCommands = () =>
+export interface NodeCommandsDeps {
+  readonly nodes: NodeRegistryShape
+  readonly writers: NodeWritersShape
+  readonly pending: PendingCommandsShape
+}
+
+export const makeNodeCommands = (deps: NodeCommandsDeps) =>
   Effect.gen(function* () {
-    const nodes: NodeRegistryShape = yield* NodeRegistry
-    const writers: NodeWritersShape = yield* NodeWriters
-    const pending = yield* PendingCommands
+    const { nodes, writers, pending } = deps
 
     const send: NodeCommandsShape['send'] = (input) =>
       Effect.gen(function* () {
@@ -129,4 +138,11 @@ export const makeNodeCommands = () =>
     return { send, sendOk } satisfies NodeCommandsShape
   })
 
-export const nodeCommandsLayer = () => Layer.effect(NodeCommands, makeNodeCommands())
+export const nodeCommandsLayer = () =>
+  Layer.effect(
+    NodeCommands,
+    Effect.flatMap(
+      Effect.all({ nodes: NodeRegistry, writers: NodeWriters, pending: PendingCommands }),
+      (deps) => makeNodeCommands(deps),
+    ),
+  )

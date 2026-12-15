@@ -141,9 +141,17 @@ describe('selection', () => {
     expect(outcome).toMatchObject({ kind: 'none', reason: 'all_full' })
   })
 
-  it('skips a deferred room', () => {
+  it('still considers a deferred room, because it may be the only one', () => {
     const outcome = selectRoom([candidate({ deferred: true })], context({ level: 42 }))
-    expect(outcome).toMatchObject({ kind: 'none', reason: 'all_deferred' })
+    expect(outcome).toMatchObject({ kind: 'selected', roomId: 'r1' })
+  })
+
+  it('ranks a deferred room below an otherwise equal one', () => {
+    const outcome = selectRoom(
+      [candidate({ roomId: 'backoff', deferred: true }), candidate({ roomId: 'fresh' })],
+      context({ level: 42 }),
+    )
+    expect(outcome).toMatchObject({ kind: 'selected', roomId: 'fresh' })
   })
 
   it('reports level_blocked when every room is quarantined', () => {
