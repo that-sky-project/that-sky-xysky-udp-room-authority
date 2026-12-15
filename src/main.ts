@@ -34,7 +34,9 @@ import { ResultCode } from '@that-sky/qwd-protocol'
  */
 
 const configPath = (): string => {
-  const fromArgument = process.argv.find((argument) => argument.endsWith('.yml'))
+  // First non-flag argument is a YAML path; the manager otherwise reads
+  // config.yml from the working directory.
+  const fromArgument = process.argv.slice(2).find((argument) => !argument.startsWith('-'))
   return path.resolve(process.cwd(), fromArgument ?? 'config.yml')
 }
 
