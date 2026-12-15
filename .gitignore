@@ -1,21 +1,9 @@
-# Dependencies
 node_modules/
-
-# Build output
 dist/
-
-# Logs
 *.log
-npm-debug.log*
-
-# OS / editor
+*.tsbuildinfo
+coverage/
+.vitest/
 .DS_Store
 Thumbs.db
-
-scripts/*
-!scripts/simulate-merge.mjs
-!scripts/verify-core-contracts.mjs
-!scripts/lifecycle-bootstrap-fixture.mjs
-!scripts/*.test.mjs
-
 .vscode/
