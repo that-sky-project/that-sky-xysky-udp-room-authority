@@ -139,12 +139,20 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
     const locations: RoomStoreShape['locations'] = () =>
       Effect.map(Ref.get(ref), (state) => [...state.locations.values()])
 
+    /**
+     * A player's location.
+     *
+     * A player who has visibly left is reported as absent even though the
+     * record is retained for a short grace window: callers asking "where is
+     * this player" mean "who is in the room", not "who was". The retained
+     * record exists only to recognise late frames, and is visible through
+     * `playersIn`'s departure handling and the sweep.
+     */
     const location: RoomStoreShape['location'] = (playerId) =>
       Effect.map(Ref.get(ref), (state) => {
         const found = state.locations.get(playerId)
         if (found === undefined) return undefined
-        // Expiry is evaluated on read, so a stopped timer cannot pin a player.
-        return isDeparted(found, Date.now()) ? undefined : found
+        return found.leavingAt !== undefined || isDeparted(found, Date.now()) ? undefined : found
       })
 
     const playersIn: RoomStoreShape['playersIn'] = (roomId) =>
