@@ -19,7 +19,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.13",
-    "@that-sky/qwd-protocol": "file:../../that-sky-qwd-protocol",
+    "@that-sky/qwd-protocol": "git+ssh://git@github.com/that-sky-project/that-sky-qwd-protocol.git#master",
     "effect": "^4.2.1",
     "hono": "^4.13.27",
     "ws": "^8.21.3",
