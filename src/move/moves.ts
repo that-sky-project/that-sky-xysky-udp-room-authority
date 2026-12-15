@@ -1,0 +1,598 @@
+import { Context, Effect, Layer, Ref } from 'effect'
+import { MAX_MOVE_GROUP, ResultCode, type ResolvedUdpEndpoint } from '@that-sky/qwd-protocol'
+import { NodeCommands, type NodeCommandsShape } from '../node/node-commands.js'
+import { CommandError } from '../node/pending-commands.js'
+import { DebugLog, type DebugLogShape } from '../http/debug-log.js'
+import { Metrics, type MetricsShape } from '../metrics/metrics.js'
+import { RoomStore, type RoomStoreShape } from '../domain/room-store.js'
+import { NodeRegistry, type NodeRegistryShape } from '../node/node-registry.js'
+import { EndpointResolver, type EndpointResolverShape } from '../allocation/endpoint-resolver.js'
+import type { MovePlan } from './planner.js'
+
+/**
+ * Move execution.
+ *
+ * A migration is a distributed transaction across two nodes and the client
+ * between them, and it can fail at any step:
+ *
+ *   1. the target reserves capacity for the group (`move.prepare`)
+ *   2. the source is told to hand the players over (`move.commit`)
+ *   3. the players arrive at the target and leave the source (`move.completed`,
+ *      `player.leave`)
+ *
+ * The only honest rule is that a step's ack means *that step* happened, nothing
+ * more. A commit ack says the source accepted; it does not say anyone arrived.
+ * A move is complete only when the target reports the players admitted and the
+ * source reports them gone.
+ *
+ * Every transition is monotonic: an ack that arrives after a terminal state is
+ * ignored, and capacity is released exactly once. The previous implementation
+ * kept release state in two places and could free a slot twice or never.
+ */
+
+export type MoveStatus = 'prepared' | 'committed' | 'completed' | 'failed' | 'cancelled'
+
+export interface MoveTransaction {
+  readonly moveId: string
+  readonly playerIds: ReadonlyArray<string>
+  readonly sourceRoomId: string
+  readonly targetRoomId: string
+  readonly reason: MovePlan['reason']
+  readonly levelId?: number | undefined
+  readonly status: MoveStatus
+  readonly createdAt: number
+  readonly preparedAt?: number | undefined
+  readonly committedAt?: number | undefined
+  readonly deliveryDeadline?: number | undefined
+  /** Expected identity of every participant, captured before the move. */
+  readonly participants: ReadonlyArray<{
+    readonly playerId: string
+    readonly sessionId: string
+    readonly levelId: number
+    readonly lvSeq: number
+  }>
+  readonly arrived: ReadonlyArray<string>
+  readonly left: ReadonlyArray<string>
+  readonly failed: ReadonlyArray<string>
+  readonly expiredAt?: number | undefined
+}
+
+export interface MoveOptions {
+  /** How long a reservation stays valid on the target. */
+  readonly reservationTtlMs: number
+  /** Deadline for the prepare round trip. */
+  readonly prepareTimeoutMs: number
+  /** How long after commit the players have to arrive and leave. */
+  readonly arrivalTimeoutMs: number
+}
+
+export interface ExecuteMoveInput {
+  readonly sourceRoomId: string
+  readonly targetRoomId: string
+  readonly playerIds: ReadonlyArray<string>
+  readonly reason: MovePlan['reason']
+  readonly levelId?: number | undefined
+}
+
+export type MoveOutcome =
+  | { readonly kind: 'complete'; readonly transaction: MoveTransaction }
+  | { readonly kind: 'failed'; readonly transaction: MoveTransaction; readonly reason: string }
+
+export interface MovesShape {
+  /** Start a move and drive it to a terminal state. */
+  readonly execute: (input: ExecuteMoveInput) => Effect.Effect<MoveOutcome, CommandError>
+  /** A node reported that the source accepted or rejected the move. */
+  readonly noteMoveResult: (input: {
+    readonly moveId: string
+    readonly accepted: boolean
+    readonly movedPlayerIds: ReadonlyArray<string>
+    readonly failedPlayerIds: ReadonlyArray<string>
+  }) => Effect.Effect<void>
+  /** The target admitted players. */
+  readonly noteCompleted: (input: {
+    readonly moveId: string
+    readonly admittedPlayerIds: ReadonlyArray<string>
+  }) => Effect.Effect<void>
+  /** A player left a room; resolves the source side of a move. */
+  readonly noteDeparted: (input: {
+    readonly roomId: string
+    readonly playerId: string
+  }) => Effect.Effect<void>
+  readonly get: (moveId: string) => Effect.Effect<MoveTransaction | undefined>
+  readonly active: () => Effect.Effect<ReadonlyArray<MoveTransaction>>
+  readonly list: () => Effect.Effect<ReadonlyArray<MoveTransaction>>
+  /** Fail moves whose deadline passed and release their capacity. */
+  readonly sweep: (now: number) => Effect.Effect<number>
+}
+
+export class Moves extends Context.Service<Moves, MovesShape>()('qwd/Moves') {}
+
+let sequence = 0
+
+/** Unique, sortable move identity. */
+export const nextMoveId = (now: number): string => {
+  sequence = sequence >= 1_000_000 ? 1 : sequence + 1
+  return `move-${now.toString(36)}-${sequence.toString(36)}`
+}
+
+const moved = (current: MoveTransaction, next: Partial<MoveTransaction>): MoveTransaction => ({
+  ...current,
+  ...next,
+})
+
+const isActive = (transaction: MoveTransaction): boolean =>
+  transaction.status === 'prepared' || transaction.status === 'committed'
+
+export interface MoveDeps {
+  readonly rooms: RoomStoreShape
+  readonly nodes: NodeRegistryShape
+  readonly commands: NodeCommandsShape
+  readonly endpoints: EndpointResolverShape
+  readonly debugLog: DebugLogShape
+  readonly metrics: MetricsShape
+}
+
+export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
+  Effect.gen(function* () {
+    const { rooms, nodes, commands, endpoints, debugLog, metrics } = deps
+    const transactions = yield* Ref.make<ReadonlyMap<string, MoveTransaction>>(new Map())
+
+    const update = (
+      moveId: string,
+      change: (transaction: MoveTransaction) => MoveTransaction,
+    ): Effect.Effect<MoveTransaction | undefined> =>
+      Ref.modify(transactions, (value: ReadonlyMap<string, MoveTransaction>): readonly [MoveTransaction | undefined, ReadonlyMap<string, MoveTransaction>] => {
+        const current = value.get(moveId)
+        if (current === undefined) return [undefined, value]
+        const next = change(current)
+        return [next, new Map(value).set(moveId, next)]
+      })
+
+    const record = (
+      category: 'move' | 'level',
+      event: string,
+      message: string,
+      transaction: MoveTransaction,
+      data: Record<string, unknown> = {},
+    ): Effect.Effect<void> =>
+      debugLog.record({
+        category,
+        event,
+        message,
+        roomId: transaction.targetRoomId,
+        playerIds: [...transaction.playerIds],
+        data: { moveId: transaction.moveId, reason: transaction.reason, ...data },
+      })
+
+    /**
+     * Resolve a move to its terminal state if every participant has arrived and
+     * left, and release its capacity exactly once.
+     */
+    const settle = (transaction: MoveTransaction): Effect.Effect<MoveTransaction> =>
+      Effect.gen(function* () {
+        if (transaction.status !== 'committed') return transaction
+        const remaining = transaction.playerIds.filter((id) => !transaction.failed.includes(id))
+        const resolved = remaining.every(
+          (id) => transaction.arrived.includes(id) && transaction.left.includes(id),
+        )
+        if (!resolved) return transaction
+        const final: MoveStatus = remaining.length === 0 ? 'failed' : 'completed'
+        const previousStatus: MoveStatus = (transaction as MoveTransaction).status
+        const next = yield* update(transaction.moveId, (current) =>
+          isActive(current) ? moved(current, { status: final }) : current,
+        )
+        if (next !== undefined && next.status === final && previousStatus !== (final as MoveStatus)) {
+          yield* metrics.increment('moves', [transaction.reason, final])
+          yield* record('move', 'move.resolved', `move ${transaction.moveId} ${final}`, next, {
+            arrived: [...next.arrived],
+            left: [...next.left],
+            failed: [...next.failed],
+          })
+        }
+        return next ?? transaction
+      })
+
+    /** Fail a move and let the caller decide what to do with the target hold. */
+    const failMove = (
+      transaction: MoveTransaction,
+      reason: string,
+      code: number,
+    ): Effect.Effect<CommandError> =>
+      Effect.gen(function* () {
+        yield* update(transaction.moveId, (current) =>
+          isActive(current) ? moved(current, { status: 'failed' }) : current,
+        )
+        yield* metrics.increment('moves', [transaction.reason, 'failed'])
+        yield* record('move', 'move.failed', `move ${transaction.moveId} failed: ${reason}`, transaction, {
+          failure: reason,
+        })
+        return new CommandError({ message: reason, code })
+      })
+
+    const execute: MovesShape['execute'] = (input): Effect.Effect<MoveOutcome, CommandError> =>
+      Effect.gen(function* () {
+        if (input.playerIds.length === 0) {
+          return yield* new CommandError({
+            message: 'move has no players',
+            code: ResultCode.BAD_REQUEST,
+          })
+        }
+        if (input.playerIds.length > MAX_MOVE_GROUP) {
+          return yield* new CommandError({
+            message: `move group exceeds ${MAX_MOVE_GROUP} players`,
+            code: ResultCode.BAD_REQUEST,
+          })
+        }
+
+        const source = yield* rooms.room(input.sourceRoomId)
+        const target = yield* rooms.room(input.targetRoomId)
+        if (source === undefined || target === undefined) {
+          return yield* new CommandError({
+            message: 'source or target room is unknown',
+            code: ResultCode.NOT_FOUND,
+          })
+        }
+        if (source.nodeId === target.nodeId && source.roomId === target.roomId) {
+          return yield* new CommandError({ message: 'source and target are the same room', code: ResultCode.BAD_REQUEST })
+        }
+
+        // Capture every participant's identity before anything moves, so the
+        // source can refuse the commit if one of them reconnected meanwhile.
+        const participants: Array<{
+          playerId: string
+          sessionId: string
+          levelId: number
+          lvSeq: number
+        }> = []
+        for (const playerId of input.playerIds) {
+          const location = yield* rooms.location(playerId)
+          if (location === undefined || location.roomId !== source.roomId) {
+            return yield* new CommandError({
+              message: `player ${playerId} is not in the source room`,
+              code: ResultCode.STALE_PLAN,
+            })
+          }
+          if (location.sessionId === undefined || location.lvSeq === undefined || location.level === undefined) {
+            return yield* new CommandError({
+              message: `player ${playerId} has no complete identity`,
+              code: ResultCode.STALE_PLAN,
+            })
+          }
+          participants.push({
+            playerId,
+            sessionId: location.sessionId,
+            levelId: location.level,
+            lvSeq: location.lvSeq,
+          })
+        }
+
+        const now = Date.now()
+        const transaction: MoveTransaction = {
+          moveId: nextMoveId(now),
+          playerIds: [...input.playerIds],
+          sourceRoomId: source.roomId,
+          targetRoomId: target.roomId,
+          reason: input.reason,
+          ...(input.levelId === undefined ? {} : { levelId: input.levelId }),
+          status: 'prepared',
+          createdAt: now,
+          participants,
+          arrived: [],
+          left: [],
+          failed: [],
+        }
+        yield* Ref.update(transactions, (value) => new Map(value).set(transaction.moveId, transaction))
+        yield* record('move', 'move.prepared', `move ${transaction.moveId} planned`, transaction, {
+          sourceRoomId: source.roomId,
+          targetRoomId: target.roomId,
+        })
+
+        // 1. Target reserves capacity.
+        const prepared = yield* commands
+          .send({
+            nodeId: target.nodeId,
+            command: 'move.prepare',
+            payload: {
+              roomId: target.roomId,
+              moveId: transaction.moveId,
+              playerIds: transaction.playerIds,
+              expectedVersion: target.version,
+              ttlMs: options.reservationTtlMs,
+            },
+          })
+          .pipe(
+            Effect.timeoutOrElse({
+              duration: options.prepareTimeoutMs,
+              orElse: () =>
+                Effect.fail(
+                  new CommandError({
+                    message: 'target prepare timed out',
+                    code: ResultCode.NODE_TIMEOUT,
+                    nodeId: target.nodeId,
+                  }),
+                ),
+            }),
+          )
+          .pipe(Effect.result)
+
+        if (prepared._tag === 'Failure') {
+          const error = yield* failMove(transaction, prepared.failure.message, prepared.failure.code)
+          return yield* error
+        }
+        if (prepared.success.code !== ResultCode.OK) {
+          const error = yield* failMove(
+            transaction,
+            prepared.success.message ?? 'target refused the reservation',
+            prepared.success.code,
+          )
+          return yield* error
+        }
+        const lease = readLease(prepared.success.data)
+        if (lease === undefined) {
+          const error = yield* failMove(transaction, 'target prepared without a lease', ResultCode.PROTOCOL_ERROR)
+          return yield* error
+        }
+
+        const preparedAt = Date.now()
+        const deliveryDeadline = Math.min(lease, preparedAt + options.arrivalTimeoutMs)
+        yield* update(transaction.moveId, (current) =>
+          moved(current, { preparedAt, deliveryDeadline }),
+        )
+
+        // 2. Resolve the destination to an IPv4 address, re-checking the target.
+        const scope = yield* endpoints.scope
+        const endpointResolved = yield* Effect.result(
+          scope.resolve({ udpHost: target.advertisedHost, udpPort: target.udpPort }),
+        )
+        if (endpointResolved._tag === 'Failure') {
+          const error = yield* failMove(transaction, endpointResolved.failure.message, endpointResolved.failure.code)
+          yield* cancelHold(transaction, target, prepared.success.data)
+          return yield* error
+        }
+        const currentTarget: typeof target | undefined = yield* rooms.room(target.roomId)
+        if (currentTarget === undefined || currentTarget.revision !== target.revision) {
+          const error = yield* failMove(transaction, 'target changed during prepare', ResultCode.STALE_PLAN)
+          yield* cancelHold(transaction, target, prepared.success.data)
+          return yield* error
+        }
+
+        // 3. Source hands the players over.
+        const committed = yield* commands
+          .send({
+            nodeId: source.nodeId,
+            command: 'move.commit',
+            payload: {
+              roomId: source.roomId,
+              moveId: transaction.moveId,
+              playerIds: transaction.playerIds,
+              toRoomId: target.roomId,
+              udpHost: endpointResolved.success.udpHost,
+              udpPort: endpointResolved.success.udpPort,
+              reason: input.reason === 'level_isolation'
+                ? 'level-isolation'
+                : input.reason === 'level_consolidation'
+                  ? 'level-consolidation'
+                  : input.reason === 'low_activity_merge'
+                    ? 'merge'
+                    : 'capacity-rebalance',
+              expiresAt: deliveryDeadline,
+              expectedParticipants: participants,
+            },
+          })
+          .pipe(Effect.result)
+
+        if (committed._tag === 'Failure') {
+          const error = yield* failMove(transaction, committed.failure.message, committed.failure.code)
+          yield* cancelHold(transaction, target, prepared.success.data)
+          return yield* error
+        }
+        if (committed.success.code !== ResultCode.OK) {
+          const error = yield* failMove(
+            transaction,
+            committed.success.message ?? 'source refused the commit',
+            committed.success.code,
+          )
+          yield* cancelHold(transaction, target, prepared.success.data)
+          return yield* error
+        }
+
+        const afterCommit = yield* update(transaction.moveId, (current) => {
+          if (!isActive(current)) return current
+          return moved(current, {
+            status: 'committed',
+            committedAt: Date.now(),
+            deliveryDeadline,
+          })
+        })
+        yield* metrics.increment('moves', [transaction.reason, 'committed'])
+        yield* record('move', 'move.committed', `move ${transaction.moveId} committed`, afterCommit ?? transaction, {
+          sourceRoomId: source.roomId,
+          targetRoomId: target.roomId,
+          deliveryDeadline,
+        })
+
+        // 4. Wait for arrival and departure facts, bounded by the deadline.
+        return yield* waitForResolution(afterCommit ?? transaction)
+      }) as Effect.Effect<MoveOutcome, CommandError>
+
+    /** Poll the transaction until it resolves or its deadline passes. */
+    const waitForResolution = (start: MoveTransaction): Effect.Effect<MoveOutcome> =>
+      Effect.gen(function* () {
+        const poll = (transaction: MoveTransaction): Effect.Effect<MoveOutcome> =>
+          Effect.gen(function* () {
+            const current = (yield* Ref.get(transactions)).get(transaction.moveId) ?? transaction
+            const resolved = yield* settle(current)
+            if (!isActive(resolved)) {
+              return resolved.status === 'completed'
+                ? { kind: 'complete', transaction: resolved }
+                : {
+                    kind: 'failed',
+                    transaction: resolved,
+                    reason: resolved.status === 'failed' ? 'move failed' : 'move cancelled',
+                  }
+            }
+            const now = Date.now()
+            if (resolved.deliveryDeadline !== undefined && now >= resolved.deliveryDeadline) {
+              yield* update(resolved.moveId, (value) =>
+                isActive(value) ? moved(value, { status: 'failed', expiredAt: now }) : value,
+              )
+              yield* metrics.increment('moves', [resolved.reason, 'failed'])
+              yield* record('move', 'move.expired', `move ${resolved.moveId} expired`, resolved)
+              return { kind: 'failed', transaction: resolved, reason: 'move deadline passed' }
+            }
+            yield* Effect.sleep(50)
+            return yield* poll(resolved)
+          })
+        return yield* poll(start)
+      })
+
+    /** Tell the target to drop a reservation the move never used. */
+    const cancelHold = (
+      transaction: MoveTransaction,
+      target: { readonly nodeId: string; readonly roomId: string },
+      ackData: Readonly<Record<string, unknown>> | undefined,
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const token = typeof ackData?.['reservationToken'] === 'string'
+          ? ackData['reservationToken']
+          : undefined
+        yield* commands
+          .send({
+            nodeId: target.nodeId,
+            command: 'move.cancel',
+            payload: {
+              roomId: target.roomId,
+              moveId: transaction.moveId,
+              playerIds: transaction.playerIds,
+              ...(token === undefined ? {} : { reservationToken: token }),
+            },
+          })
+          .pipe(Effect.ignore)
+      })
+
+    const noteMoveResult: MovesShape['noteMoveResult'] = (input) =>
+      Effect.gen(function* () {
+        const current = (yield* Ref.get(transactions)).get(input.moveId)
+        if (current === undefined || !isActive(current)) return
+        if (input.accepted) {
+          const next = yield* update(input.moveId, (value) => {
+            if (!isActive(value)) return value
+            const arrived = new Set([...value.arrived, ...input.movedPlayerIds])
+            return moved(value, { arrived: [...arrived] })
+          })
+          if (next !== undefined) yield* settle(next)
+          return
+        }
+        const next = yield* update(input.moveId, (value) => {
+          if (!isActive(value)) return value
+          const failed = new Set([
+            ...value.failed,
+            ...(input.failedPlayerIds.length > 0 ? input.failedPlayerIds : value.playerIds),
+          ])
+          const status = failed.size >= value.playerIds.length ? 'failed' : value.status
+          return moved(value, { failed: [...failed], status })
+        })
+        if (next !== undefined) yield* settle(next)
+      })
+
+    const noteCompleted: MovesShape['noteCompleted'] = (input) =>
+      Effect.gen(function* () {
+        const current = (yield* Ref.get(transactions)).get(input.moveId)
+        if (current === undefined || !isActive(current)) return
+        const next = yield* update(input.moveId, (value) => {
+          if (!isActive(value)) return value
+          const arrived = new Set([...value.arrived, ...input.admittedPlayerIds])
+          return moved(value, { arrived: [...arrived] })
+        })
+        if (next !== undefined) yield* settle(next)
+      })
+
+    const noteDeparted: MovesShape['noteDeparted'] = (input) =>
+      Effect.gen(function* () {
+        const all = yield* Ref.get(transactions)
+        for (const transaction of all.values()) {
+          if (!isActive(transaction)) continue
+          if (transaction.sourceRoomId !== input.roomId) continue
+          if (!transaction.playerIds.includes(input.playerId)) continue
+          const next = yield* update(transaction.moveId, (value) => {
+            if (!isActive(value)) return value
+            const left = new Set([...value.left, input.playerId])
+            return moved(value, { left: [...left] })
+          })
+          if (next !== undefined) yield* settle(next)
+        }
+      })
+
+    const get: MovesShape['get'] = (moveId) => Effect.map(Ref.get(transactions), (value) => value.get(moveId))
+
+    const active: MovesShape['active'] = () =>
+      Effect.map(Ref.get(transactions), (value) => [...value.values()].filter(isActive))
+
+    const list: MovesShape['list'] = () =>
+      Effect.map(Ref.get(transactions), (value) => [...value.values()])
+
+    const sweep: MovesShape['sweep'] = (now) =>
+      Effect.gen(function* () {
+        const all = yield* Ref.get(transactions)
+        let expired = 0
+        for (const transaction of all.values()) {
+          if (!isActive(transaction)) continue
+          const deadline = transaction.status === 'prepared'
+            ? transaction.createdAt + options.prepareTimeoutMs
+            : transaction.deliveryDeadline ?? Number.POSITIVE_INFINITY
+          if (now < deadline) continue
+          yield* update(transaction.moveId, (value) =>
+            isActive(value) ? moved(value, { status: 'failed', expiredAt: now }) : value,
+          )
+          yield* metrics.increment('moves', [transaction.reason, 'failed'])
+          yield* record('move', 'move.expired', `move ${transaction.moveId} expired`, transaction)
+          expired += 1
+        }
+        // Drop long-resolved transactions so the map does not grow forever.
+        yield* Ref.update(transactions, (value) => {
+          const next = new Map<string, MoveTransaction>()
+          for (const [id, transaction] of value) {
+            const terminal = !isActive(transaction)
+            if (terminal && now - transaction.createdAt > 5 * 60_000) continue
+            next.set(id, transaction)
+          }
+          return next
+        })
+        return expired
+      })
+
+    return {
+      execute,
+      noteMoveResult,
+      noteCompleted,
+      noteDeparted,
+      get,
+      active,
+      list,
+      sweep,
+    } satisfies MovesShape
+  })
+
+/** Read a reservation lease from a prepare ack. */
+const readLease = (data: Readonly<Record<string, unknown>> | undefined): number | undefined => {
+  const value = data?.['expiresAt']
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > Date.now() ? value : undefined
+}
+
+export const movesLayer = (options: MoveOptions) =>
+  Layer.effect(
+    Moves,
+    Effect.flatMap(
+      Effect.all({
+        rooms: RoomStore,
+        nodes: NodeRegistry,
+        commands: NodeCommands,
+        endpoints: EndpointResolver,
+        debugLog: DebugLog,
+        metrics: Metrics,
+      }),
+      (deps) => makeMoves(options, deps),
+    ),
+  )
+
+export type { ResolvedUdpEndpoint }

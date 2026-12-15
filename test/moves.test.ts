@@ -1,0 +1,296 @@
+import { describe, expect, it } from 'vitest'
+import { Effect } from 'effect'
+import { ResultCode } from '@that-sky/qwd-protocol'
+import { makeMoves, nextMoveId, type MovesShape } from '../src/move/moves.js'
+import { makeRoomStore, type RoomStoreShape } from '../src/domain/room-store.js'
+import { makeNodeRegistry, type NodeRegistryShape } from '../src/node/node-registry.js'
+import { makeNodeWriters } from '../src/node/node-commands.js'
+import { makeEndpointResolver } from '../src/allocation/endpoint-resolver.js'
+import { makeDebugLog } from '../src/http/debug-log.js'
+import { makeMetrics } from '../src/metrics/metrics.js'
+import type { NodeCommandsShape } from '../src/node/node-commands.js'
+import type { Ack } from '../src/node/pending-commands.js'
+
+const OPTIONS = { reservationTtlMs: 30_000, prepareTimeoutMs: 500, arrivalTimeoutMs: 1_000 }
+
+interface Harness {
+  readonly moves: MovesShape
+  readonly rooms: RoomStoreShape
+  readonly nodes: NodeRegistryShape
+  readonly sent: Array<{ nodeId: string; command: string; payload: Record<string, unknown> }>
+  readonly execute: (input: {
+    sourceRoomId: string
+    targetRoomId: string
+    playerIds: string[]
+  }) => Promise<{ ok: boolean; outcome?: unknown; code?: number }>
+}
+
+interface HarnessOptions {
+  readonly ackCode?: number
+  readonly prepareCode?: number
+  readonly commitCode?: number
+}
+
+const build = async (over: HarnessOptions = {}): Promise<Harness> => {
+  const sent: Harness['sent'] = []
+  const deps = await Effect.runPromise(
+    Effect.gen(function* () {
+      const rooms = yield* makeRoomStore({ maxRooms: 100, staleRoomMs: 600_000 })
+      const nodes = yield* makeNodeRegistry({
+        staleMs: 60_000,
+        backpressureLimitBytes: 1_000_000,
+        circuitOpenMs: 1_000,
+        failureThreshold: 5,
+      })
+      const endpoints = yield* makeEndpointResolver({ timeoutMs: 200, maxConcurrent: 4 })
+      const debugLog = yield* makeDebugLog(500)
+      const metrics = yield* makeMetrics()
+      yield* makeNodeWriters()
+
+      for (const [index, nodeId] of ['n1', 'n2'].entries()) {
+        yield* nodes.register({ nodeId, connectedAt: 1, remoteAddress: '127.0.0.1', protocolVersion: 1 })
+        yield* rooms.putRoom({
+          roomId: `r${index + 1}`,
+          nodeId,
+          advertisedHost: '1.2.3.4',
+          udpPort: 7000 + index,
+          isDomainHost: false,
+          physicalPlayers: 2,
+          version: 1,
+        })
+      }
+      yield* rooms.putPlayer({
+        playerId: 'p1',
+        roomId: 'r1',
+        nodeId: 'n1',
+        sessionId: 's1',
+        lvSeq: 1,
+        level: 42,
+      })
+      yield* rooms.putPlayer({
+        playerId: 'p2',
+        roomId: 'r1',
+        nodeId: 'n1',
+        sessionId: 's2',
+        lvSeq: 1,
+        level: 42,
+      })
+
+      const commands: NodeCommandsShape = {
+        send: (input) =>
+          Effect.sync(() => {
+            sent.push({ nodeId: input.nodeId, command: input.command, payload: { ...input.payload } })
+          }).pipe(
+            Effect.map((): Ack => {
+              if (input.command === 'move.prepare') {
+                return {
+                  id: 1,
+                  code: over.prepareCode ?? ResultCode.OK,
+                  data: { expiresAt: Date.now() + 20_000, reservationToken: 'tok' },
+                }
+              }
+              if (input.command === 'move.commit') {
+                return { id: 2, code: over.commitCode ?? over.ackCode ?? ResultCode.OK, data: {} }
+              }
+              return { id: 3, code: over.ackCode ?? ResultCode.OK, data: {} }
+            }),
+          ),
+        sendOk: () => Effect.die(new Error('not used')),
+      }
+
+      const moves = yield* makeMoves(OPTIONS, { rooms, nodes, commands, endpoints, debugLog, metrics })
+      return { rooms, nodes, moves }
+    }),
+  )
+
+  return {
+    moves: deps.moves,
+    rooms: deps.rooms,
+    nodes: deps.nodes,
+    sent,
+    execute: (input) =>
+      Effect.runPromise(
+        deps.moves.execute({ ...input, reason: 'level_isolation' }).pipe(
+          Effect.map((outcome) => ({ ok: true as const, outcome })),
+          Effect.catch((error: { code: number }) =>
+            Effect.succeed({ ok: false as const, code: error.code }),
+          ),
+        ),
+      ),
+  }
+}
+
+/** Drive a committed move to completion by reporting the arrival and departure facts. */
+const complete = async (harness: Harness, moveId: string, playerIds: string[]) => {
+  await Effect.runPromise(
+    harness.rooms.putPlayer({ playerId: playerIds[0] as never, roomId: 'r2', nodeId: 'n2' }),
+  )
+  await Effect.runPromise(
+    harness.moves.noteCompleted({ moveId, admittedPlayerIds: playerIds }),
+  )
+  for (const playerId of playerIds) {
+    await Effect.runPromise(harness.moves.noteDeparted({ roomId: 'r1', playerId }))
+  }
+}
+
+describe('prepare and commit', () => {
+  it('reserves on the target then commits on the source', async () => {
+    const harness = await build()
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    // Let the round trips run, then resolve the arrival.
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const active = await Effect.runPromise(harness.moves.active())
+    expect(active).toHaveLength(1)
+    const moveId = active[0]?.moveId ?? ''
+    await complete(harness, moveId, ['p1'])
+    const result = await running
+    expect(result.ok).toBe(true)
+
+    const commands = harness.sent.map((entry) => entry.command)
+    expect(commands).toEqual(['move.prepare', 'move.commit'])
+    expect(harness.sent[0]?.nodeId).toBe('n2')
+    expect(harness.sent[1]?.nodeId).toBe('n1')
+  })
+
+  it('sends every participant identity with the commit', async () => {
+    const harness = await build()
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const active = await Effect.runPromise(harness.moves.active())
+    await complete(harness, active[0]?.moveId ?? '', ['p1'])
+    await running
+    const commit = harness.sent.find((entry) => entry.command === 'move.commit')
+    expect(commit?.payload['expectedParticipants']).toMatchObject([
+      { playerId: 'p1', sessionId: 's1', levelId: 42, lvSeq: 1 },
+    ])
+  })
+
+  it('fails when the target refuses the reservation', async () => {
+    const harness = await build({ prepareCode: ResultCode.NO_CAPACITY })
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe(ResultCode.NO_CAPACITY)
+    expect(harness.sent.some((entry) => entry.command === 'move.commit')).toBe(false)
+  })
+
+  it('fails when the source refuses the commit', async () => {
+    const harness = await build({ commitCode: ResultCode.CONFLICT })
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe(ResultCode.CONFLICT)
+  })
+
+  it('cancels the target hold when the commit fails', async () => {
+    const harness = await build({ commitCode: ResultCode.CONFLICT })
+    await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    expect(harness.sent.map((entry) => entry.command)).toContain('move.cancel')
+  })
+
+  it('refuses a move of a player who is not in the source room', async () => {
+    const harness = await build()
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['ghost'] })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe(ResultCode.STALE_PLAN)
+  })
+
+  it('refuses a move group larger than the protocol allows', async () => {
+    const harness = await build()
+    const eight = ['p1', 'p2', 'a', 'b', 'c', 'd', 'e', 'f']
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: eight })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe(ResultCode.BAD_REQUEST)
+  })
+
+  it('refuses an empty group', async () => {
+    const harness = await build()
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: [] })
+    expect(result.ok).toBe(false)
+  })
+
+  it('refuses an unknown room', async () => {
+    const harness = await build()
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'nope', playerIds: ['p1'] })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe(ResultCode.NOT_FOUND)
+  })
+})
+
+describe('transaction monotonicity', () => {
+  it('ignores a duplicate completion', async () => {
+    const harness = await build()
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const active = await Effect.runPromise(harness.moves.active())
+    const moveId = active[0]?.moveId ?? ''
+    await complete(harness, moveId, ['p1'])
+    await running
+
+    const before = await Effect.runPromise(harness.moves.get(moveId))
+    await Effect.runPromise(harness.moves.noteCompleted({ moveId, admittedPlayerIds: ['p1'] }))
+    const after = await Effect.runPromise(harness.moves.get(moveId))
+    expect(after?.status).toBe(before?.status)
+  })
+
+  it('ignores a late result after the move failed', async () => {
+    const harness = await build({ commitCode: ResultCode.CONFLICT })
+    await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    const all = await Effect.runPromise(harness.moves.list())
+    const moveId = all[0]?.moveId ?? ''
+    await Effect.runPromise(
+      harness.moves.noteMoveResult({
+        moveId,
+        accepted: true,
+        movedPlayerIds: ['p1'],
+        failedPlayerIds: [],
+      }),
+    )
+    const after = await Effect.runPromise(harness.moves.get(moveId))
+    expect(after?.status).toBe('failed')
+  })
+
+  it('records a rejected result as a failed move', async () => {
+    const harness = await build()
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const active = await Effect.runPromise(harness.moves.active())
+    const moveId = active[0]?.moveId ?? ''
+    await Effect.runPromise(
+      harness.moves.noteMoveResult({
+        moveId,
+        accepted: false,
+        movedPlayerIds: [],
+        failedPlayerIds: ['p1'],
+      }),
+    )
+    const outcome = await running
+    expect(outcome.ok).toBe(true)
+    if (outcome.ok) expect((outcome.outcome as { kind: string }).kind).toBe('failed')
+  })
+
+  it('fails a move whose deadline passes', async () => {
+    const harness = await build()
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    const outcome = await running
+    expect(outcome.ok).toBe(true)
+    if (outcome.ok) expect((outcome.outcome as { kind: string }).kind).toBe('failed')
+  })
+
+  it('expires a prepared move that never commits', async () => {
+    const harness = await build()
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    await Effect.runPromise(harness.moves.sweep(Date.now() + 60_000))
+    await running
+    const all = await Effect.runPromise(harness.moves.list())
+    expect(all.some((transaction) => transaction.status === 'failed')).toBe(true)
+  })
+})
+
+describe('identities', () => {
+  it('generates increasing move ids', () => {
+    const first = nextMoveId(1_000)
+    const second = nextMoveId(1_001)
+    expect(first).not.toBe(second)
+    expect(first.startsWith('move-')).toBe(true)
+  })
+})

@@ -1,0 +1,372 @@
+import { describe, expect, it } from 'vitest'
+import {
+  DEFAULT_PLANNER_OPTIONS,
+  activityOf,
+  bondedPeerOutside,
+  clusterOf,
+  eligibilityOf,
+  levelsIn,
+  movableByLevel,
+  planIsolation,
+  planMerge,
+  retainedLevel,
+  splitCount,
+  type PlanRoom,
+  type PlannablePlayer,
+  type TargetRoom,
+} from '../src/move/planner.js'
+
+const NOW = 1_000_000
+
+const player = (over: Partial<PlannablePlayer> & { playerId: string }): PlannablePlayer => ({
+  receivedAt: NOW - 100,
+  sessionId: 's1',
+  lvSeq: 1,
+  levelId: 1,
+  status: 'ACTIVE',
+  ...over,
+})
+
+const room = (over: Partial<PlanRoom> & { roomId: string }): PlanRoom => {
+  const players = over.players ?? []
+  return {
+    roomId: over.roomId,
+    occupancy: over.occupancy ?? players.length,
+    capacity: 8,
+    draining: over.draining ?? false,
+    players,
+    physical: over.physical ?? players,
+  }
+}
+
+const target = (roomValue: PlanRoom, over: Partial<TargetRoom> = {}): TargetRoom => ({
+  room: roomValue,
+  activity: activityOf(roomValue, NOW),
+  freeSlots: 8 - roomValue.occupancy,
+  ...over,
+})
+
+const OPTIONS = { ...DEFAULT_PLANNER_OPTIONS, protectedLevels: new Set<number>() }
+
+describe('eligibility', () => {
+  it('allows a settled active player with a known level', () => {
+    expect(eligibilityOf(player({ playerId: 'p1' }), OPTIONS, NOW)).toEqual({ movable: true })
+  })
+
+  it('refuses a player still inside the join settle window', () => {
+    const verdict = eligibilityOf(player({ playerId: 'p1', roomJoinedAt: NOW - 100 }), OPTIONS, NOW)
+    expect(verdict).toMatchObject({ movable: false, reason: 'settling' })
+  })
+
+  it('refuses a player still inside the level change window', () => {
+    const verdict = eligibilityOf(player({ playerId: 'p1', levelChangedAt: NOW - 100 }), OPTIONS, NOW)
+    expect(verdict.reason).toBe('settling')
+  })
+
+  it('allows a player past both windows', () => {
+    const verdict = eligibilityOf(
+      player({ playerId: 'p1', roomJoinedAt: NOW - 60_000, levelChangedAt: NOW - 60_000 }),
+      OPTIONS,
+      NOW,
+    )
+    expect(verdict.movable).toBe(true)
+  })
+
+  it('refuses a moving player', () => {
+    expect(eligibilityOf(player({ playerId: 'p1', status: 'MOVING' }), OPTIONS, NOW).reason).toBe(
+      'not_active',
+    )
+  })
+
+  it('refuses a stale observation', () => {
+    expect(eligibilityOf(player({ playerId: 'p1', receivedAt: NOW - 60_000 }), OPTIONS, NOW).reason).toBe(
+      'stale',
+    )
+  })
+
+  it('refuses a player without a session identity', () => {
+    expect(
+      eligibilityOf(player({ playerId: 'p1', sessionId: undefined }), OPTIONS, NOW).reason,
+    ).toBe('missing_identity')
+  })
+
+  it('refuses a player on an unknown level', () => {
+    expect(eligibilityOf(player({ playerId: 'p1', levelId: undefined }), OPTIONS, NOW).reason).toBe(
+      'unknown_level',
+    )
+  })
+
+  it('refuses a player on a protected level', () => {
+    const options = { ...OPTIONS, protectedLevels: new Set([3905084854]) }
+    expect(
+      eligibilityOf(player({ playerId: 'p1', levelId: 3905084854 }), options, NOW).reason,
+    ).toBe('protected_level')
+  })
+})
+
+describe('level composition', () => {
+  it('reports every level physically present', () => {
+    const value = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1 }),
+        player({ playerId: 'p2', levelId: 2 }),
+        player({ playerId: 'p3', levelId: 2 }),
+      ],
+    })
+    expect(levelsIn(value)).toEqual(new Set([1, 2]))
+  })
+
+  it('keeps the largest group', () => {
+    const value = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1 }),
+        player({ playerId: 'p2', levelId: 2 }),
+        player({ playerId: 'p3', levelId: 2 }),
+      ],
+    })
+    expect(retainedLevel(value)).toBe(2)
+  })
+
+  it('breaks a tie in favour of the group that just arrived', () => {
+    const value = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1, levelChangedAt: NOW - 100_000 }),
+        player({ playerId: 'p2', levelId: 2, levelChangedAt: NOW - 1_000 }),
+      ],
+    })
+    expect(retainedLevel(value)).toBe(2)
+  })
+
+  it('groups only movable players', () => {
+    const value = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1 }),
+        player({ playerId: 'p2', levelId: 1, status: 'MOVING' }),
+      ],
+    })
+    expect(movableByLevel(value, OPTIONS, NOW).get(1)?.map((entry) => entry.playerId)).toEqual(['p1'])
+  })
+})
+
+describe('isolation', () => {
+  it('plans nothing for a single-level room', () => {
+    const source = room({ roomId: 'r1', players: [player({ playerId: 'p1', levelId: 1 })] })
+    const plans = planIsolation(source, [target(room({ roomId: 'r2' }))], OPTIONS, NOW)
+    expect(plans).toEqual([])
+  })
+
+  it('moves the minority level out of a mixed room', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1 }),
+        player({ playerId: 'p2', levelId: 2 }),
+        player({ playerId: 'p3', levelId: 2 }),
+      ],
+    })
+    const plans = planIsolation(source, [target(room({ roomId: 'r2' }))], OPTIONS, NOW)
+    expect(plans).toHaveLength(1)
+    expect(plans[0]).toMatchObject({ playerIds: ['p1'], targetRoomId: 'r2', levelId: 1 })
+  })
+
+  it('prefers an empty target so the composition stays single-level', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [player({ playerId: 'p1', levelId: 1 }), player({ playerId: 'p2', levelId: 2 })],
+    })
+    const empty = target(room({ roomId: 'empty' }))
+    const sameLevel = target(room({ roomId: 'same', players: [player({ playerId: 'p9', levelId: 2 })] }))
+    const plans = planIsolation(source, [sameLevel, empty], OPTIONS, NOW)
+    expect(plans[0]?.targetRoomId).toBe('empty')
+  })
+
+  it('falls back to a target already on the moving level', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [player({ playerId: 'p1', levelId: 1 }), player({ playerId: 'p2', levelId: 2 })],
+    })
+    const occupiedOther = target(
+      room({ roomId: 'other', players: [player({ playerId: 'p7', levelId: 3 })] }),
+    )
+    const sameLevel = target(room({ roomId: 'same', players: [player({ playerId: 'p9', levelId: 1 })] }))
+    const plans = planIsolation(source, [occupiedOther, sameLevel], OPTIONS, NOW)
+    expect(plans[0]?.targetRoomId).toBe('same')
+  })
+
+  it('never targets a mixed room', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [player({ playerId: 'p1', levelId: 1 }), player({ playerId: 'p2', levelId: 2 })],
+    })
+    const mixed = target(
+      room({
+        roomId: 'mixed',
+        players: [player({ playerId: 'p8', levelId: 1 }), player({ playerId: 'p9', levelId: 3 })],
+      }),
+    )
+    const plans = planIsolation(source, [mixed], OPTIONS, NOW)
+    expect(plans).toHaveLength(0)
+  })
+
+  it('moves every non-protected level out of a quarantined room', () => {
+    const options = { ...OPTIONS, protectedLevels: new Set([3905084854]) }
+    const source = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 3905084854 }),
+        player({ playerId: 'p2', levelId: 1 }),
+        player({ playerId: 'p3', levelId: 2 }),
+      ],
+    })
+    const plans = planIsolation(
+      source,
+      [target(room({ roomId: 'r2' })), target(room({ roomId: 'r3' }))],
+      options,
+      NOW,
+    )
+    expect(plans.map((plan) => plan.levelId).sort()).toEqual([1, 2])
+  })
+
+  it('never moves a protected player', () => {
+    const options = { ...OPTIONS, protectedLevels: new Set([3905084854]) }
+    const source = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 3905084854 }),
+        player({ playerId: 'p2', levelId: 1 }),
+      ],
+    })
+    const plans = planIsolation(source, [target(room({ roomId: 'r2' }))], options, NOW)
+    expect(plans.flatMap((plan) => plan.playerIds)).not.toContain('p1')
+  })
+
+  it('uses one target per plan', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1 }),
+        player({ playerId: 'p2', levelId: 2 }),
+        player({ playerId: 'p3', levelId: 2 }),
+        player({ playerId: 'p4', levelId: 3 }),
+        player({ playerId: 'p5', levelId: 3 }),
+      ],
+    })
+    const plans = planIsolation(source, [target(room({ roomId: 'r2' }))], OPTIONS, NOW)
+    const targets = plans.map((plan) => plan.targetRoomId)
+    expect(new Set(targets).size).toBe(targets.length)
+  })
+})
+
+describe('merge', () => {
+  const quiet = () =>
+    room({
+      roomId: 'r1',
+      players: [player({ playerId: 'p1', levelId: 1, receivedAt: NOW - 5_000, stateAt: NOW - 5_000 })],
+    })
+
+  it('refuses a busy room', () => {
+    const source = room({
+      roomId: 'r1',
+      players: Array.from({ length: 7 }, (_, index) => player({ playerId: `p${index}`, levelId: 1 })),
+    })
+    const outcome = planMerge(source, activityOf(source, NOW), [], OPTIONS, NOW)
+    expect(outcome).toMatchObject({ kind: 'none', reason: 'pressure_below_threshold' })
+  })
+
+  it('refuses a protected room', () => {
+    const options = { ...OPTIONS, protectedLevels: new Set([1]) }
+    const source = quiet()
+    const outcome = planMerge(source, activityOf(source, NOW), [], options, NOW)
+    expect(outcome).toMatchObject({ kind: 'none', reason: 'protected_level' })
+  })
+
+  it('refuses a draining room', () => {
+    const source = { ...quiet(), draining: true }
+    const outcome = planMerge(source, activityOf(source, NOW), [], OPTIONS, NOW)
+    expect(outcome).toMatchObject({ kind: 'none', reason: 'draining' })
+  })
+
+  it('plans a merge into a busier same-level room', () => {
+    const source = quiet()
+    const destination = room({
+      roomId: 'r2',
+      players: [
+        player({ playerId: 'p8', levelId: 1, velocity: 5 }),
+        player({ playerId: 'p9', levelId: 1, velocity: 5 }),
+        player({ playerId: 'p10', levelId: 1, velocity: 5 }),
+        player({ playerId: 'p11', levelId: 1, velocity: 5 }),
+        player({ playerId: 'p12', levelId: 1, velocity: 5 }),
+      ],
+    })
+    const outcome = planMerge(source, activityOf(source, NOW), [target(destination)], OPTIONS, NOW)
+    expect(outcome.kind).toBe('plan')
+    if (outcome.kind === 'plan') {
+      expect(outcome.plan).toMatchObject({ sourceRoomId: 'r1', targetRoomId: 'r2', reason: 'player_rebalance' })
+      expect(outcome.plan.gain).toBeGreaterThan(0)
+    }
+  })
+
+  it('never merges into a room on another level', () => {
+    const source = quiet()
+    const destination = room({
+      roomId: 'r2',
+      players: [
+        player({ playerId: 'p8', levelId: 2, velocity: 5 }),
+        player({ playerId: 'p9', levelId: 2, velocity: 5 }),
+        player({ playerId: 'p10', levelId: 2, velocity: 5 }),
+      ],
+    })
+    const outcome = planMerge(source, activityOf(source, NOW), [target(destination)], OPTIONS, NOW)
+    expect(outcome.kind).toBe('none')
+  })
+
+  it('merges into a room that is emptier but more active', () => {
+    const source = quiet()
+    const destination = room({ roomId: 'r2', players: [player({ playerId: 'p8', levelId: 1 })] })
+    const outcome = planMerge(source, activityOf(source, NOW), [target(destination)], OPTIONS, NOW)
+    expect(outcome.kind).toBe('plan')
+  })
+})
+
+describe('bonds and clusters', () => {
+  const bond = (a: PlannablePlayer, b: PlannablePlayer): void => {
+    ;(a as { affinity?: Record<string, number> }).affinity = { [b.playerId]: 1 }
+  }
+
+  it('refuses to split a hard-bonded pair', () => {
+    const a = player({ playerId: 'p1', levelId: 1 })
+    const b = player({ playerId: 'p2', levelId: 1 })
+    bond(a, b)
+    expect(bondedPeerOutside(['p1'], [a, b])).toBe('p2')
+  })
+
+  it('allows a group that carries the whole bond', () => {
+    const a = player({ playerId: 'p1', levelId: 1 })
+    const b = player({ playerId: 'p2', levelId: 1 })
+    bond(a, b)
+    expect(bondedPeerOutside(['p1', 'p2'], [a, b])).toBeUndefined()
+  })
+
+  it('ignores a weak affinity', () => {
+    const a = player({ playerId: 'p1', levelId: 1 })
+    const b = player({ playerId: 'p2', levelId: 1 })
+    ;(a as { affinity?: Record<string, number> }).affinity = { p2: 0.5 }
+    expect(bondedPeerOutside(['p1'], [a, b])).toBeUndefined()
+  })
+
+  it('finds cluster mates within the radius', () => {
+    const a = player({ playerId: 'p1', levelId: 1, position: [0, 0, 0] })
+    const b = player({ playerId: 'p2', levelId: 1, position: [1, 0, 0] })
+    const far = player({ playerId: 'p3', levelId: 1, position: [500, 0, 0] })
+    const cluster = clusterOf([a], [a, b, far], OPTIONS, NOW)
+    expect([...cluster].sort()).toEqual(['p1', 'p2'])
+  })
+
+  it('counts only mates left behind', () => {
+    expect(splitCount([player({ playerId: 'p1' })], new Set(['p1', 'p2']))).toBe(1)
+  })
+})
