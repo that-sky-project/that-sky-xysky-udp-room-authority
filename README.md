@@ -85,6 +85,26 @@ that is the contract existing callers speak.
 | `GET /metrics` | Prometheus text format |
 | `GET /debug/logs` | In-memory event history; `limit`/`since`/`category`/`roomId`/`playerId` |
 | `GET /debug/cluster` | Cluster snapshot; `?summary=1` returns totals only |
+| `POST /debug/move` | Operator move `{ sourceRoomId, targetRoomId, playerIds }`; see below |
+
+### Manual moves
+
+`POST /debug/move` is an **operator override**. It runs the same transaction as the
+planner, but no planning policy applies:
+
+- affinity bonds are ignored, so a bonded peer may be moved alone;
+- level composition is ignored, so one group may span levels;
+- the group ceiling is ignored: a whole room may be named at once. A native move
+  packet carries at most seven players, so the manager batches the rest, and each
+  batch is its own transaction.
+
+Only physical facts remain enforced: the rooms must exist, the players must be in
+the source room, and the target must have capacity. A player whose identity
+(`sessionId`/`lvSeq`) is not complete still moves; the manager then omits the
+identity snapshot and the source validates presence only.
+
+The reply is `{ moves: [...] }`, one transaction outcome per batch.
+
 
 ## WebSocket control channel
 

@@ -74,6 +74,21 @@ export interface ExecuteMoveInput {
   readonly levelId?: number | undefined
 }
 
+/** Operator override: no policy gate applies, and the group may fill a room. */
+export interface ManualMoveInput {
+  readonly sourceRoomId: string
+  readonly targetRoomId: string
+  readonly playerIds: ReadonlyArray<string>
+}
+
+export interface ManualMoveResult {
+  /**
+   * One transaction per wire batch. The native move packet carries at most
+   * `MAX_MOVE_GROUP` players, so a full room always needs more than one.
+   */
+  readonly moves: ReadonlyArray<MoveOutcome>
+}
+
 export type MoveOutcome =
   | { readonly kind: 'complete'; readonly transaction: MoveTransaction }
   | { readonly kind: 'failed'; readonly transaction: MoveTransaction; readonly reason: string }
@@ -81,6 +96,18 @@ export type MoveOutcome =
 export interface MovesShape {
   /** Start a move and drive it to a terminal state. */
   readonly execute: (input: ExecuteMoveInput) => Effect.Effect<MoveOutcome, CommandError>
+  /**
+   * Operator override.
+   *
+   * Manual moves ignore every planning policy: affinity bonds, level
+   * composition and the group-size ceiling are all planner concerns, and an
+   * operator asking for a move has already decided. Only physical facts remain
+   * enforced (the rooms exist, the players are there, the target has room).
+   *
+   * The wire format carries at most `MAX_MOVE_GROUP` players per native move,
+   * so a larger request is split into batches and run in order.
+   */
+  readonly executeManual: (input: ManualMoveInput) => Effect.Effect<ManualMoveResult, CommandError>
   /** A node reported that the source accepted or rejected the move. */
   readonly noteMoveResult: (input: {
     readonly moveId: string
@@ -211,12 +238,15 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
 
     const execute: MovesShape['execute'] = (input): Effect.Effect<MoveOutcome, CommandError> =>
       Effect.gen(function* () {
+        const manual = input.reason === 'manual'
         if (input.playerIds.length === 0) {
           return yield* new CommandError({
             message: 'move has no players',
             code: ResultCode.BAD_REQUEST,
           })
         }
+        // A planner plan is bounded by the wire format; a manual request is
+        // batched before it gets here, so the same ceiling still applies.
         if (input.playerIds.length > MAX_MOVE_GROUP) {
           return yield* new CommandError({
             message: `move group exceeds ${MAX_MOVE_GROUP} players`,
@@ -252,7 +282,11 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
               code: ResultCode.STALE_PLAN,
             })
           }
+          // A manual move is an explicit operator instruction: a player whose
+          // identity is not fully known (no level yet) still moves, and the
+          // source is told to check presence only rather than a generation.
           if (location.sessionId === undefined || location.lvSeq === undefined || location.level === undefined) {
+            if (manual) continue
             return yield* new CommandError({
               message: `player ${playerId} has no complete identity`,
               code: ResultCode.STALE_PLAN,
@@ -378,7 +412,12 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
                       ? 'manual'
                       : 'capacity-rebalance',
               expiresAt: deliveryDeadline,
-              expectedParticipants: participants,
+              // An operator override may include a player whose identity is not
+              // fully known; omitting the snapshot tells the source to validate
+              // presence only, instead of a generation that would reject it.
+              ...(participants.length === transaction.playerIds.length
+                ? { expectedParticipants: participants }
+                : {}),
             },
           })
           .pipe(Effect.result)
@@ -563,8 +602,45 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         return expired
       })
 
+    /**
+     * Operator override.
+     *
+     * Every policy a planner applies — affinity bonds, level composition, the
+     * seven-player ceiling — exists to keep automatic decisions sane. An
+     * operator asking for a specific move has already made that decision, so
+     * only physical limits remain: the rooms must exist, the players must be in
+     * the source, and the target must have capacity.
+     *
+     * The native packet carries at most `MAX_MOVE_GROUP` players, so a larger
+     * request is split into batches and run in order. Each batch is its own
+     * transaction; a batch that fails is reported and the rest still run.
+     */
+    const executeManual: MovesShape['executeManual'] = (input): Effect.Effect<ManualMoveResult, CommandError> =>
+      Effect.gen(function* () {
+        if (input.playerIds.length === 0) {
+          return yield* new CommandError({ message: 'move has no players', code: ResultCode.BAD_REQUEST })
+        }
+        if (new Set(input.playerIds).size !== input.playerIds.length) {
+          return yield* new CommandError({ message: 'move repeats a player', code: ResultCode.BAD_REQUEST })
+        }
+
+        const moves: Array<MoveOutcome> = []
+        for (let index = 0; index < input.playerIds.length; index += MAX_MOVE_GROUP) {
+          const batch = input.playerIds.slice(index, index + MAX_MOVE_GROUP)
+          const outcome = yield* execute({
+            sourceRoomId: input.sourceRoomId,
+            targetRoomId: input.targetRoomId,
+            playerIds: batch,
+            reason: 'manual',
+          })
+          moves.push(outcome)
+        }
+        return { moves }
+      })
+
     return {
       execute,
+      executeManual,
       noteMoveResult,
       noteCompleted,
       noteDeparted,

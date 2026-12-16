@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { Effect, Result, Schema } from 'effect'
 import {
   ResultCode,
+  ROOM_CAPACITY,
   httpStatusForCode,
   wirePlayerId,
   wireRoomId,
@@ -83,7 +84,12 @@ const BatchLookup = Schema.Struct({
 const DebugMoveRequest = Schema.Struct({
   sourceRoomId: wireRoomId,
   targetRoomId: wireRoomId,
-  playerIds: Schema.Array(wirePlayerId).check(Schema.isMinLength(1), Schema.isMaxLength(7)),
+  // An operator may move a whole room. The native move packet carries at most
+  // seven players, so the manager batches anything larger.
+  playerIds: Schema.Array(wirePlayerId).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(ROOM_CAPACITY),
+  ),
   reason: Schema.optional(Schema.String.check(Schema.isMaxLength(64))),
 })
 
@@ -357,11 +363,10 @@ export const createHttpApp = (deps: HttpDeps): Hono => {
 
     const outcome = await Effect.runPromise(
       Effect.result(
-        deps.moves.execute({
+        deps.moves.executeManual({
           sourceRoomId: decoded.success.sourceRoomId,
           targetRoomId: decoded.success.targetRoomId,
           playerIds: decoded.success.playerIds,
-          reason: 'manual',
         }),
       ),
     )

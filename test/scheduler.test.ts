@@ -69,6 +69,7 @@ const build = async (
             }
           }),
         active: () => Effect.succeed([]),
+        executeManual: () => Effect.succeed({ moves: [] }),
         noteMoveResult: () => Effect.void,
         noteCompleted: () => Effect.void,
         noteDeparted: () => Effect.void,

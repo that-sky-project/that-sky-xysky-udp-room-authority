@@ -83,6 +83,22 @@ npm start          # node dist/main.js
 | `GET /metrics` | Prometheus 文本格式 |
 | `GET /debug/logs` | 内存事件历史；`limit`/`since`/`category`/`roomId`/`playerId` |
 | `GET /debug/cluster` | 集群快照；`?summary=1` 只返回汇总 |
+| `POST /debug/move` | 运维手动迁移 `{ sourceRoomId, targetRoomId, playerIds }`，见下 |
+
+### 手动迁移
+
+`POST /debug/move` 是**运维覆盖**，与自动规划走同一套事务，但**不受规划策略约束**：
+
+- 不看亲密度（硬亲和）——可以单独搬走一个已绑定同伴的玩家；
+- 不看关卡构成——可以把不同 level 的玩家放在同一组；
+- 不看分组上限——可一次指定整个房间；原生迁移报文每组最多 7 人，超过部分由管理器自动分批，
+  每批是一个独立事务。
+
+仍然保留的只有物理约束：房间必须存在、玩家必须在源房间、目标必须有可用容量。玩家身份
+（`sessionId`/`lvSeq`）不完整时也照常迁移，此时管理器不附带身份快照，源节点只校验在场。
+
+响应为 `{ moves: [...] }`，每个元素是一批的事务结果。
+
 
 ## WebSocket 控制通道
 
