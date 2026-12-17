@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Effect } from 'effect'
-import { ROOM_CAPACITY } from '@that-sky/qwd-protocol'
+import { ROOM_CAPACITY, ResultCode } from '@that-sky/qwd-protocol'
+import { CommandError } from '../src/node/pending-commands.js'
 import { makeMoveScheduler, type MoveSchedulerOptions } from '../src/move/scheduler.js'
 import { makeRoomStore, type RoomStoreShape } from '../src/domain/room-store.js'
 import { makeTelemetryStore, type TelemetryStoreShape } from '../src/domain/telemetry-store.js'
@@ -444,5 +445,111 @@ describe('settle windows', () => {
     expect(harness.executed).toEqual([])
     // Once that window has passed the room can be planned again.
     expect(await harness.run(firstAt + 1_000)).toBe(1)
+  })
+})
+
+describe('target capacity and oscillation guards', () => {
+  it('skips a room whose node-reserved seats leave no capacity', async () => {
+    const harness = await build()
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* seedRoom(harness, 'r1', 'n1', [
+          { playerId: 'p1', level: 1 },
+          { playerId: 'p2', level: 2 },
+        ])
+        yield* seedRoom(harness, 'r2', 'n2', [{ playerId: 'q1', level: 1 }])
+        yield* harness.rooms.putRoom({
+          roomId: 'r2',
+          nodeId: 'n2',
+          advertisedHost: '1.2.3.4',
+          udpPort: 7001,
+          isDomainHost: false,
+          physicalPlayers: 1,
+          reservedSlots: 7,
+          version: 2,
+        })
+        yield* seedRoom(harness, 'r3', 'n3', [])
+      }),
+    )
+    const attempts = await harness.run(Date.now())
+    expect(attempts).toBe(1)
+    expect(harness.executed[0]).toMatchObject({ sourceRoomId: 'r1', targetRoomId: 'r3' })
+  })
+
+  it('falls back to an alternative target when the first attempt is rejected', async () => {
+    const executed: ExecuteMoveInput[] = []
+    let first = true
+    const deps = await Effect.runPromise(
+      Effect.gen(function* () {
+        const rooms = yield* makeRoomStore({ maxRooms: 100, staleRoomMs: 600_000 })
+        const telemetry = yield* makeTelemetryStore()
+        const debugLog = yield* makeDebugLog(200)
+        const moves: MovesShape = {
+          execute: (input) =>
+            Effect.gen(function* () {
+              if (first) {
+                first = false
+                return yield* new CommandError({ message: 'target room is full', code: ResultCode.NO_CAPACITY })
+              }
+              executed.push(input)
+              return {
+                kind: 'complete' as const,
+                transaction: {
+                  moveId: `m-${executed.length}`,
+                  playerIds: input.playerIds,
+                  sourceRoomId: input.sourceRoomId,
+                  targetRoomId: input.targetRoomId,
+                  reason: input.reason,
+                  status: 'completed' as const,
+                  createdAt: Date.now(),
+                  participants: [],
+                  arrived: input.playerIds,
+                  left: input.playerIds,
+                  failed: [],
+                },
+              }
+            }),
+          active: () => Effect.succeed([]),
+          executeManual: () => Effect.succeed({ moves: [] }),
+          noteMoveResult: () => Effect.void,
+          noteCompleted: () => Effect.void,
+          noteDeparted: () => Effect.void,
+          get: () => Effect.succeed(undefined),
+          list: () => Effect.succeed([]),
+          sweep: () => Effect.succeed(0),
+        }
+        const scheduler = yield* makeMoveScheduler(OPTIONS, { rooms, telemetry, moves, debugLog })
+        const seedHarness = { rooms, telemetry, debugLog, executed: [], run: async () => 0, stability: async () => [] }
+        yield* seedRoom(seedHarness, 'r1', 'n1', [
+          { playerId: 'p1', level: 1 },
+          { playerId: 'p2', level: 2 },
+        ])
+        yield* rooms.putRoom({ roomId: 'r2', nodeId: 'n2', advertisedHost: '1.2.3.4', udpPort: 7001, isDomainHost: false, physicalPlayers: 0, version: 1 })
+        yield* rooms.putRoom({ roomId: 'r3', nodeId: 'n3', advertisedHost: '1.2.3.4', udpPort: 7002, isDomainHost: false, physicalPlayers: 0, version: 1 })
+        return { scheduler }
+      }),
+    )
+    const attempts = await Effect.runPromise(deps.scheduler.runCycle(Date.now()))
+    expect(attempts).toBe(2)
+    expect(executed).toHaveLength(1)
+  })
+
+  it('enforces the remigrate cooldown before moving the same player again', async () => {
+    const harness = await build({ planner: { ...OPTIONS.planner, remigrateCooldownMs: 20_000 } })
+    const now = Date.now()
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* seedRoom(harness, 'r1', 'n1', [
+          { playerId: 'p1', level: 1 },
+          { playerId: 'p2', level: 2 },
+        ])
+        yield* seedRoom(harness, 'r2', 'n2', [])
+      }),
+    )
+    expect(await harness.run(now)).toBe(1)
+    // The mock store does not apply the move; the scheduler still remembers
+    // that p1 moved and must not move it again inside the cooldown.
+    expect(await harness.run(now + 1_000)).toBe(0)
+    expect(harness.executed).toHaveLength(1)
   })
 })

@@ -273,15 +273,16 @@ describe('isolation', () => {
     expect(plans[0]?.playerIds.slice().sort()).toEqual(['p1', 'p2'])
   })
 
-  it('does not plan a move that would leave a bonded peer behind', () => {
+  it('ignores a cross-level bond after a map change', () => {
     const a = player({ playerId: 'p1', levelId: 1 })
     const b = player({ playerId: 'p2', levelId: 2 })
     ;(a as { affinity?: Record<string, number> }).affinity = { p2: 1 }
     const source = room({ roomId: 'r1', players: [a, b] })
-    // p1 is the minority level but cannot leave without p2, and p2 is the
-    // retained level's only member; the source node would reject either plan.
+    // The affinity predates a map change: p2 is now on another level, so it
+    // must not stop p1 from being isolated out of the mixed room.
     const plans = planIsolation(source, [target(room({ roomId: 'r2' }))], OPTIONS, NOW)
-    expect(plans).toEqual([])
+    expect(plans).toHaveLength(1)
+    expect(plans[0]?.playerIds).toEqual(['p1'])
   })
 })
 
@@ -392,5 +393,95 @@ describe('bonds and clusters', () => {
 
   it('counts only mates left behind', () => {
     expect(splitCount([player({ playerId: 'p1' })], new Set(['p1', 'p2']))).toBe(1)
+  })
+})
+
+describe('capacity and batch safety', () => {
+  it('never targets a full room (including node-reserved seats)', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [player({ playerId: 'p1', levelId: 1 }), player({ playerId: 'p2', levelId: 2 })],
+    })
+    const full = target(room({ roomId: 'full', players: Array.from({ length: 8 }, (_, i) => player({ playerId: `f${i}`, levelId: 1 })) }), { freeSlots: 0 })
+    const reserved = target(room({
+      roomId: 'reserved',
+      players: [player({ playerId: 'r1p', levelId: 1 })],
+      reservedSlots: 7,
+    }), { freeSlots: 0 })
+    const plans = planIsolation(source, [full, reserved], OPTIONS, NOW)
+    expect(plans).toEqual([])
+  })
+
+  it('prefers a same-level room over an empty room and lists alternatives', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [player({ playerId: 'p1', levelId: 1 }), player({ playerId: 'p2', levelId: 2 })],
+    })
+    const sameLevel = target(room({ roomId: 'same', players: [player({ playerId: 'p9', levelId: 1 })] }))
+    const empty = target(room({ roomId: 'empty' }))
+    const plans = planIsolation(source, [empty, sameLevel], OPTIONS, NOW)
+    expect(plans[0]?.targetRoomId).toBe('same')
+    expect(plans[0]?.alternativeTargets).toContain('empty')
+  })
+
+  it('never splits a multi-player level group to fit a smaller target', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1 }),
+        player({ playerId: 'p2', levelId: 1 }),
+        player({ playerId: 'p3', levelId: 2 }),
+      ],
+    })
+    const smallSame = target(room({ roomId: 'small', players: [player({ playerId: 'p9', levelId: 1 })] }), { freeSlots: 1 })
+    const plans = planIsolation(source, [smallSame], OPTIONS, NOW)
+    expect(plans).toEqual([])
+  })
+
+  it('does not move part of a level group while a member is still settling', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1 }),
+        player({ playerId: 'p2', levelId: 1, roomJoinedAt: NOW - 100 }),
+        player({ playerId: 'p3', levelId: 1 }),
+        player({ playerId: 'p4', levelId: 2 }),
+        player({ playerId: 'p5', levelId: 2 }),
+      ],
+    })
+    const options = { ...OPTIONS, joinSettleMs: 6_000 }
+    const plans = planIsolation(source, [target(room({ roomId: 'r2' }))], options, NOW)
+    // p4/p5 are a different level group and may move; the level-1 group is
+    // incomplete because p2 is settling, so it must not be split.
+    expect(plans.map((plan) => plan.playerIds)).toEqual([['p4', 'p5']])
+  })
+
+  it('merge waits instead of splitting a party that does not fit the target', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [
+        player({ playerId: 'p1', levelId: 1, receivedAt: NOW - 5_000, stateAt: NOW - 5_000 }),
+        player({ playerId: 'p2', levelId: 1, receivedAt: NOW - 5_000, stateAt: NOW - 5_000 }),
+      ],
+    })
+    const destination = room({
+      roomId: 'r2',
+      players: Array.from({ length: 7 }, (_, i) => player({ playerId: `p${i + 10}`, levelId: 1, velocity: 5 })),
+    })
+    const outcome = planMerge(source, activityOf(source, NOW), [target(destination)], OPTIONS, NOW)
+    expect(outcome).toEqual({ kind: 'none', reason: 'no_gain' })
+  })
+
+  it('excludes full and reserved rooms as merge targets and lists fallbacks', () => {
+    const source = room({
+      roomId: 'r1',
+      players: [player({ playerId: 'p1', levelId: 1, receivedAt: NOW - 5_000, stateAt: NOW - 5_000 })],
+    })
+    const full = room({ roomId: 'full', players: Array.from({ length: 8 }, (_, i) => player({ playerId: `f${i}`, levelId: 1, velocity: 5 })) })
+    const reserved = room({ roomId: 'reserved', players: [player({ playerId: 'r1p', levelId: 1, velocity: 5 })], reservedSlots: 7 })
+    const right = room({ roomId: 'right', players: [player({ playerId: 'p20', levelId: 1, velocity: 5 }), player({ playerId: 'p21', levelId: 1, velocity: 5 })] })
+    const outcome = planMerge(source, activityOf(source, NOW), [target(full), target(reserved), target(right)], OPTIONS, NOW)
+    expect(outcome.kind).toBe('plan')
+    if (outcome.kind === 'plan') expect(outcome.plan.targetRoomId).toBe('right')
   })
 })

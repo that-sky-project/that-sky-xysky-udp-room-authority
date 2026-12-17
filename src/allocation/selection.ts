@@ -90,7 +90,10 @@ export interface Decision {
 
 export type SelectionOutcome =
   | Decision
-  | { readonly kind: 'none'; readonly reason: 'no_room' | 'all_full' | 'all_deferred' | 'level_blocked' }
+  | {
+      readonly kind: 'none'
+      readonly reason: 'no_room' | 'all_full' | 'all_deferred' | 'level_blocked' | 'no_matching_level'
+    }
 
 export interface Evaluation {
   readonly candidate: SelectionCandidate
@@ -114,30 +117,65 @@ const hasProtectedLevel = (
  *   protected-free and single-level; allowed, but worse than a clean room
  * - `undefined`: this room must not receive this player at all
  */
+/**
+ * Whether a room's current occupancy can accept a player of `level` without
+ * creating a mixed (crossed) room.
+ *
+ * Only a genuinely empty room accepts any level (including unknown). Otherwise
+ * the room must be provably single-level on the player's own level and contain
+ * no occupants with unknown levels.
+ */
+export const occupancyAllowsLevel = (
+  occupancy: Occupancy,
+  level: number | undefined,
+): boolean => {
+  const isEmpty =
+    occupancy.effective === 0 &&
+    occupancy.levels.size === 0 &&
+    occupancy.unknownLevels === 0
+  if (isEmpty) return true
+  if (level === undefined) return false
+  if (occupancy.unknownLevels > 0) return false
+  return occupancy.levels.size === 1 && occupancy.levels.has(level)
+}
+
 export const levelTierOf = (
   candidate: SelectionCandidate,
   context: SelectionContext,
 ): LevelTier | undefined => {
   const protectedPlayer = context.level !== undefined && context.protectedLevels.has(context.level)
   const roomProtected = hasProtectedLevel(candidate, context.protectedLevels)
+  const isEmpty =
+    candidate.occupancy.effective === 0 &&
+    candidate.levels.size === 0 &&
+    candidate.unknownLevels === 0
 
-  if (context.protectedLevels.size === 0) return 0
-
-  if (protectedPlayer) {
-    // A protected player is only ever placed in a room with no protected
-    // occupant, and only when the room's composition is fully known: an
-    // unknown occupant might be on the protected level.
+  if (context.protectedLevels.size > 0) {
+    if (protectedPlayer) {
+      // A protected player is only ever placed in a room with no protected
+      // occupant, and only when the room's composition is fully known: an
+      // unknown occupant might be on the protected level.
+      if (roomProtected) return undefined
+      if (candidate.occupancy.effective === 0) return 0
+      if (candidate.unknownLevels > 0) return undefined
+      if (candidate.levels.size > 1) return undefined
+      return candidate.levels.size > 0 ? 1 : undefined
+    }
+    // A non-protected player may never enter a room that already holds a
+    // protected level, under any circumstances.
     if (roomProtected) return undefined
-    if (candidate.occupancy.effective === 0) return 0
-    if (candidate.unknownLevels > 0) return undefined
-    if (candidate.levels.size > 1) return undefined
-    return candidate.levels.size > 0 ? 1 : undefined
   }
 
-  // A non-protected player may never enter a room that already holds a
-  // protected level, under any circumstances.
-  if (roomProtected) return undefined
-  return 0
+  // A player without a level can only be placed into a genuinely empty room:
+  // anywhere else risks creating a mixed ("crossed") room.
+  if (context.level === undefined) return isEmpty ? 0 : undefined
+  // A player with a known level only joins an empty room or a room that is
+  // provably on that same single level. Mixed rooms, rooms on another level
+  // and rooms with unknown occupants are not valid destinations.
+  if (isEmpty) return 0
+  if (candidate.unknownLevels > 0) return undefined
+  if (candidate.levels.size === 1 && candidate.levels.has(context.level)) return 0
+  return undefined
 }
 
 /** Score a candidate; higher is better. */

@@ -151,7 +151,7 @@ export const makeEventApplier = (deps: EventDeps) =>
           readonly isHost?: boolean | undefined
         }
       >,
-      occupancy: { readonly physicalPlayers: number },
+      occupancy: { readonly physicalPlayers: number; readonly reservedSlots?: number | undefined },
       changed: ReadonlyArray<string>,
       removed: ReadonlyArray<string>,
     ): Effect.Effect<void> =>
@@ -188,6 +188,7 @@ export const makeEventApplier = (deps: EventDeps) =>
             udpPort: room.udpPort,
             isDomainHost: room.isDomainHost,
             physicalPlayers: occupancy.physicalPlayers,
+            reservedSlots: Math.min(ROOM_CAPACITY, Math.max(0, Math.trunc(occupancy.reservedSlots ?? 0))),
             version: seq,
             epoch,
           })

@@ -29,6 +29,12 @@ export interface OutstandingHold {
 export interface OccupancyInput {
   /** Players a node reports as physically present. */
   readonly physicalPlayers: number
+  /**
+   * Seats a node itself reports as reserved (move prepares and allocation
+   * leases it has not yet admitted). Local holds cover the same promises while
+   * they are in flight, so the two counts are folded once, not summed.
+   */
+  readonly reservedSlots?: number | undefined
   /** Holds promised for this room. */
   readonly holds: readonly OutstandingHold[]
   readonly now: number
@@ -62,10 +68,11 @@ export interface Occupancy {
  */
 export const occupancyOf = (input: OccupancyInput): Occupancy => {
   const physical = clampToCapacity(input.physicalPlayers)
+  const nodeReserved = clampToCapacity(input.reservedSlots ?? 0)
   const seenPlayers = new Set<string>()
   const levels = new Set<number>()
   let unknownLevels = 0
-  let reserved = 0
+  let holdReserved = 0
 
   for (const hold of input.holds) {
     if (hold.expiresAt <= input.now) continue
@@ -73,11 +80,15 @@ export const occupancyOf = (input: OccupancyInput): Occupancy => {
     // A hold for somebody already physically inside the room is a bookkeeping
     // leftover, not an extra seat.
     seenPlayers.add(hold.playerId)
-    reserved += 1
+    holdReserved += 1
     if (hold.levelId === undefined) unknownLevels += 1
     else levels.add(hold.levelId)
   }
 
+  // A confirmed local hold and the node's reservation describe the same seat.
+  // Taking the larger of the two keeps a shadow hold visible without counting
+  // a confirmed hold twice.
+  const reserved = Math.min(ROOM_CAPACITY, Math.max(nodeReserved, holdReserved))
   const effective = Math.min(ROOM_CAPACITY, physical + reserved)
   return {
     physical,

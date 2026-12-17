@@ -1,5 +1,5 @@
 import { Context, Effect, Layer, Ref } from 'effect'
-import { MAX_MOVE_GROUP, ResultCode, type ResolvedUdpEndpoint } from '@that-sky/qwd-protocol'
+import { MAX_MOVE_GROUP, ROOM_CAPACITY, ResultCode, type ResolvedUdpEndpoint } from '@that-sky/qwd-protocol'
 import { NodeCommands, type NodeCommandsShape } from '../node/node-commands.js'
 import { CommandError } from '../node/pending-commands.js'
 import { DebugLog, type DebugLogShape } from '../http/debug-log.js'
@@ -373,7 +373,16 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           moved(current, { preparedAt, deliveryDeadline }),
         )
 
-        // 2. Resolve the destination to an IPv4 address, re-checking the target.
+        // 2. Resolve the destination to an IPv4 address, then re-validate the
+        // target against the facts that actually matter for this move.
+        //
+        // The local `revision` bumps on every accepted telemetry frame, and a
+        // node publishes telemetry every second: comparing it across a DNS
+        // lookup or node round trip made almost every move fail with "target
+        // changed during prepare". Instead require that the target is still
+        // owned by the same node connection, still has room for the group
+        // (physical plus node-reserved seats), and still has a compatible
+        // level composition.
         const scope = yield* endpoints.scope
         const endpointResolved = yield* Effect.result(
           scope.resolve({ udpHost: target.advertisedHost, udpPort: target.udpPort }),
@@ -384,10 +393,42 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           return yield* error
         }
         const currentTarget: typeof target | undefined = yield* rooms.room(target.roomId)
-        if (currentTarget === undefined || currentTarget.revision !== target.revision) {
+        if (
+          currentTarget === undefined ||
+          currentTarget.nodeId !== target.nodeId ||
+          currentTarget.epoch !== target.epoch
+        ) {
           const error = yield* failMove(transaction, 'target changed during prepare', ResultCode.STALE_PLAN)
           yield* cancelHold(transaction, target, prepared.success.data)
           return yield* error
+        }
+        const targetOccupancy = yield* rooms.occupancy(target.roomId, [], Date.now())
+        // The prepare ack tells us this group's own reservation is held on the
+        // target; any other reserved seats are counted too, so a room that
+        // filled between planning and prepare is rejected here instead of
+        // letting the source start a migration nobody can finish.
+        const groupSize = transaction.playerIds.length
+        const reservedByNode = Math.max(0, currentTarget.reservedSlots - groupSize)
+        if (
+          targetOccupancy === undefined ||
+          currentTarget.physicalPlayers + reservedByNode + groupSize > ROOM_CAPACITY
+        ) {
+          const error = yield* failMove(transaction, 'target room is full', ResultCode.NO_CAPACITY)
+          yield* cancelHold(transaction, target, prepared.success.data)
+          return yield* error
+        }
+        if (!manual && participants.length === transaction.playerIds.length) {
+          const movingLevels = new Set(participants.map((participant) => participant.levelId))
+          const targetLevels = targetOccupancy.levels
+          const compatible =
+            movingLevels.size === 1 &&
+            (targetLevels.size === 0 ||
+              (targetLevels.size === 1 && targetLevels.has([...movingLevels][0] as number)))
+          if (!compatible) {
+            const error = yield* failMove(transaction, 'target level composition changed', ResultCode.STALE_PLAN)
+            yield* cancelHold(transaction, target, prepared.success.data)
+            return yield* error
+          }
         }
 
         // 3. Source hands the players over.
@@ -453,17 +494,67 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         })
 
         // 4. Wait for arrival and departure facts, bounded by the deadline.
-        return yield* waitForResolution(afterCommit ?? transaction)
+        // The target has already reserved the seats for this group; keep that
+        // reservation alive until the players arrive so another allocation or
+        // move cannot take the seats in between.
+        return yield* waitForResolution(
+          afterCommit ?? transaction,
+          target,
+          target.version,
+          prepared.success.data,
+        )
       }) as Effect.Effect<MoveOutcome, CommandError>
 
     /** Poll the transaction until it resolves or its deadline passes. */
-    const waitForResolution = (start: MoveTransaction): Effect.Effect<MoveOutcome> =>
+    const waitForResolution = (
+      start: MoveTransaction,
+      target: { readonly nodeId: string; readonly roomId: string },
+      expectedVersion: number,
+      ackData: Readonly<Record<string, unknown>> | undefined,
+    ): Effect.Effect<MoveOutcome> =>
       Effect.gen(function* () {
+        const renewEveryMs = Math.max(200, Math.floor(options.reservationTtlMs / 2))
+        let lastRenewAt = Date.now()
+        const renew = (transaction: MoveTransaction): Effect.Effect<void> =>
+          Effect.gen(function* () {
+            const now = Date.now()
+            if (now - lastRenewAt < renewEveryMs) return
+            lastRenewAt = now
+            // `move.prepare` is idempotent on the node: repeating it for the
+            // same moveId renews the existing reservation without reserving
+            // another seat (and refuses if players already arrived). The
+            // original expectedVersion is kept; the node checks it only when
+            // creating a new reservation, and a repeated prepare returns an
+            // idempotent ack once the reservation exists.
+            yield* commands
+              .send({
+                nodeId: target.nodeId,
+                command: 'move.prepare',
+                payload: {
+                  roomId: target.roomId,
+                  moveId: transaction.moveId,
+                  playerIds: transaction.playerIds,
+                  // The reservation is renewed by repeating prepare for the
+                  // same moveId. Use the original room version only if it is
+                  // still within the node's tolerance; omitting it would fail
+                  // schema validation, so send a version the node accepts by
+                  // keeping the original payload value captured before commit.
+                  expectedVersion,
+                  ttlMs: options.reservationTtlMs,
+                },
+              })
+              .pipe(Effect.ignore)
+          })
         const poll = (transaction: MoveTransaction): Effect.Effect<MoveOutcome> =>
           Effect.gen(function* () {
             const current = (yield* Ref.get(transactions)).get(transaction.moveId) ?? transaction
             const resolved = yield* settle(current)
             if (!isActive(resolved)) {
+              if (resolved.status !== 'completed') {
+                // A move that failed after prepare must release the target
+                // seats it reserved, not leave them held until TTL expiry.
+                yield* cancelHold(resolved, target, ackData)
+              }
               return resolved.status === 'completed'
                 ? { kind: 'complete', transaction: resolved }
                 : {
@@ -479,8 +570,10 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
               )
               yield* metrics.increment('moves', [resolved.reason, 'failed'])
               yield* record('move', 'move.expired', `move ${resolved.moveId} expired`, resolved)
+              yield* cancelHold(resolved, target, ackData)
               return { kind: 'failed', transaction: resolved, reason: 'move deadline passed' }
             }
+            yield* renew(resolved)
             yield* Effect.sleep(50)
             return yield* poll(resolved)
           })

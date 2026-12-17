@@ -3,6 +3,7 @@ import { MAX_MOVE_GROUP, ROOM_CAPACITY, ResultCode } from '@that-sky/qwd-protoco
 import { Moves, type MovesShape } from './moves.js'
 import {
   activityOf,
+  availableSlots,
   planIsolation,
   planMerge,
   type MovePlan,
@@ -78,6 +79,22 @@ interface StabilityRecord {
   readonly seq: number
 }
 
+/** Where the scheduler last completed a move for one player. */
+interface MoveMemory {
+  readonly movedAt: number
+  readonly sourceRoomId: string
+  readonly targetRoomId: string
+}
+
+/** Error codes where another destination may still accept the same group. */
+const TARGET_RETRYABLE = new Set<number>([
+  ResultCode.NO_CAPACITY,
+  ResultCode.STALE_PLAN,
+  ResultCode.NODE_UNAVAILABLE,
+  ResultCode.NODE_TIMEOUT,
+  ResultCode.NOT_FOUND,
+])
+
 interface PlanningView {
   readonly rooms: ReadonlyArray<PlanRoom>
   readonly targets: ReadonlyArray<TargetRoom>
@@ -104,6 +121,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
   Effect.gen(function* () {
     const { rooms, telemetry, moves, debugLog } = deps
     const stability = yield* Ref.make<ReadonlyMap<string, StabilityRecord>>(new Map())
+    const memory = yield* Ref.make<ReadonlyMap<string, MoveMemory>>(new Map())
     const running = yield* Ref.make(false)
 
     /** Build the planning view for every known room. */
@@ -111,6 +129,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
       Effect.gen(function* () {
         const listed = yield* rooms.rooms()
         const gapped = new Set(yield* telemetry.gapRooms())
+        const moved = yield* Ref.get(memory)
         const planRooms: PlanRoom[] = []
         for (const room of listed) {
           // A room whose mirror lost the sequence chain is an approximation:
@@ -144,12 +163,16 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
                 ...(level === undefined ? {} : { levelId: level }),
                 ...(stamps === undefined ? {} : { roomJoinedAt: stamps.roomJoinedAt }),
                 ...(stamps?.levelChangedAt === undefined ? {} : { levelChangedAt: stamps.levelChangedAt }),
+                ...(moved.get(location.playerId) === undefined
+                  ? {}
+                  : { movedAt: moved.get(location.playerId)?.movedAt }),
                 status: observation?.status ?? 'ACTIVE',
               } satisfies PlannablePlayer
             })
           planRooms.push({
             roomId: room.roomId,
             occupancy: room.physicalPlayers,
+            reservedSlots: room.reservedSlots,
             capacity: ROOM_CAPACITY,
             draining: room.draining,
             players,
@@ -160,7 +183,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
         const targets: TargetRoom[] = planRooms.map((room) => ({
           room,
           activity: activityOf(room, now, options.planner.distanceRadius),
-          freeSlots: Math.max(0, ROOM_CAPACITY - room.occupancy),
+          freeSlots: availableSlots(room),
         }))
         const activityByRoom = new Map(targets.map((target) => [target.room.roomId, target.activity]))
         return { rooms: planRooms, targets, activityByRoom }
@@ -239,62 +262,126 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
         }
 
         const claimedRooms = new Set<string>()
+        const unavailableRooms = new Set<string>()
         const claimedPlayers = new Set<string>()
+        const moved = yield* Ref.get(memory)
+        const reverseWindow = Math.max(60_000, (options.planner.remigrateCooldownMs ?? 0) * 3)
         let budget = options.budgetPerCycle
         let attempts = 0
         const started = Date.now()
+
+        const targetBlockedFor = (plan: MovePlan, targetRoomId: string): boolean =>
+          plan.playerIds.some((playerId) => {
+            const previous = moved.get(playerId)
+            if (previous === undefined) return false
+            if (now - previous.movedAt > reverseWindow) return false
+            // Returning a player to the room it just left is the oscillation
+            // users see as "being moved back and forth". Stay out of it.
+            return previous.sourceRoomId === targetRoomId
+          })
 
         for (const plan of plans) {
           if (attempts >= options.maxAttemptsPerCycle) break
           if (Date.now() - started >= options.maxCycleMs) break
           if (plan.playerIds.length === 0 || plan.playerIds.length > MAX_MOVE_GROUP) continue
           if (plan.playerIds.length > budget) continue
-          if (claimedRooms.has(plan.sourceRoomId) || claimedRooms.has(plan.targetRoomId)) continue
-          if (busyRooms.has(plan.sourceRoomId) || busyRooms.has(plan.targetRoomId)) continue
+          if (claimedRooms.has(plan.sourceRoomId)) continue
+          if (busyRooms.has(plan.sourceRoomId)) continue
           if (plan.playerIds.some((playerId) => claimedPlayers.has(playerId) || busyPlayers.has(playerId))) {
             continue
           }
 
+          const candidates = [plan.targetRoomId, ...(plan.alternativeTargets ?? [])].filter(
+            (roomId, index, list) =>
+              roomId !== plan.sourceRoomId &&
+              list.indexOf(roomId) === index &&
+              !targetBlockedFor(plan, roomId) &&
+              !busyRooms.has(roomId) &&
+              !claimedRooms.has(roomId) &&
+              !unavailableRooms.has(roomId),
+          )
+          if (candidates.length === 0) continue
+
           claimedRooms.add(plan.sourceRoomId)
-          claimedRooms.add(plan.targetRoomId)
           for (const playerId of plan.playerIds) claimedPlayers.add(playerId)
-          attempts += 1
+          const rejectedTargets = new Set<string>()
+          let completed = false
 
-          const outcome = yield* moves
-            .execute({
-              sourceRoomId: plan.sourceRoomId,
-              targetRoomId: plan.targetRoomId,
-              playerIds: plan.playerIds,
-              reason: plan.reason,
-              ...(plan.levelId === undefined ? {} : { levelId: plan.levelId }),
-            })
-            .pipe(Effect.result)
+          for (const targetRoomId of candidates) {
+            if (attempts >= options.maxAttemptsPerCycle) break
+            if (Date.now() - started >= options.maxCycleMs) break
+            if (rejectedTargets.has(targetRoomId)) continue
+            attempts += 1
 
-          if (outcome._tag === 'Failure') {
+            const outcome = yield* moves
+              .execute({
+                sourceRoomId: plan.sourceRoomId,
+                targetRoomId,
+                playerIds: plan.playerIds,
+                reason: plan.reason,
+                ...(plan.levelId === undefined ? {} : { levelId: plan.levelId }),
+              })
+              .pipe(Effect.result)
+
+            if (outcome._tag === 'Failure') {
+              rejectedTargets.add(targetRoomId)
+              unavailableRooms.add(targetRoomId)
+              yield* debugLog.record({
+                category: 'move',
+                event: 'move.rejected',
+                message: `plan rejected: ${outcome.failure.message}`,
+                roomId: plan.sourceRoomId,
+                playerIds: [...plan.playerIds],
+                data: { reason: plan.reason, error: outcome.failure.message, targetRoomId },
+              })
+              if (TARGET_RETRYABLE.has(outcome.failure.code)) continue
+              break
+            }
+
+            if (outcome.success.kind === 'complete') {
+              completed = true
+              budget -= plan.playerIds.length
+              yield* Ref.update(memory, (current: ReadonlyMap<string, MoveMemory>) => {
+                const next = new Map(current)
+                for (const playerId of plan.playerIds) {
+                  next.set(playerId, {
+                    movedAt: now,
+                    sourceRoomId: plan.sourceRoomId,
+                    targetRoomId,
+                  })
+                }
+                // Bound retained history so long-running managers do not grow
+                // without limit.
+                if (next.size > 10_000) {
+                  const oldest = next.keys().next().value
+                  if (oldest !== undefined) next.delete(oldest)
+                }
+                return next
+              })
+            }
             yield* debugLog.record({
-              category: 'move',
-              event: 'move.rejected',
-              message: `plan rejected: ${outcome.failure.message}`,
+              category: plan.reason.startsWith('level') ? 'level' : 'move',
+              event: outcome.success.kind === 'complete' ? 'plan.completed' : 'plan.failed',
+              message: `${plan.reason}: ${plan.sourceRoomId} -> ${targetRoomId}`,
               roomId: plan.sourceRoomId,
               playerIds: [...plan.playerIds],
-              data: { reason: plan.reason, error: outcome.failure.message },
+              data: {
+                moveId: outcome.success.transaction.moveId,
+                reason: plan.reason,
+                status: outcome.success.kind,
+                targetRoomId,
+              },
             })
-            continue
+            if (completed) {
+              claimedRooms.add(targetRoomId)
+              break
+            }
+            // A transaction that ran and ended in the failed state may have
+            // touched the source players; do not start a second attempt for the
+            // same group in the same cycle.
+            rejectedTargets.add(targetRoomId)
+            break
           }
-
-          if (outcome.success.kind === 'complete') budget -= plan.playerIds.length
-          yield* debugLog.record({
-            category: plan.reason.startsWith('level') ? 'level' : 'move',
-            event: outcome.success.kind === 'complete' ? 'plan.completed' : 'plan.failed',
-            message: `${plan.reason}: ${plan.sourceRoomId} -> ${plan.targetRoomId}`,
-            roomId: plan.sourceRoomId,
-            playerIds: [...plan.playerIds],
-            data: {
-              moveId: outcome.success.transaction.moveId,
-              reason: plan.reason,
-              status: outcome.success.kind,
-            },
-          })
         }
         return attempts
       })

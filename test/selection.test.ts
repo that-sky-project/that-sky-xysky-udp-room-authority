@@ -41,8 +41,23 @@ const context = (over: Partial<SelectionContext> = {}): SelectionContext => ({
 })
 
 describe('level tiers', () => {
-  it('allows anything when no level is protected', () => {
+  it('still excludes a mixed room even when no level is protected', () => {
     const tier = levelTierOf(candidate({ levels: [1, 2] }), context({ protectedLevels: new Set() }))
+    expect(tier).toBeUndefined()
+  })
+
+  it('keeps a known-level player out of a room on another level', () => {
+    const tier = levelTierOf(candidate({ players: 2, levels: [7] }), context({ level: 42 }))
+    expect(tier).toBeUndefined()
+  })
+
+  it('keeps a known-level player out of a room with unknown occupants', () => {
+    const tier = levelTierOf(candidate({ players: 1, levels: [42], unknown: 1 }), context({ level: 42 }))
+    expect(tier).toBeUndefined()
+  })
+
+  it('places a known-level player into a same-level room', () => {
+    const tier = levelTierOf(candidate({ players: 2, levels: [42] }), context({ level: 42 }))
     expect(tier).toBe(0)
   })
 
@@ -198,5 +213,22 @@ describe('selection', () => {
       context({ level: 42 }),
     )
     expect(evaluations).toEqual([])
+  })
+})
+
+describe('occupancy level compatibility', () => {
+  it('accepts any level into a genuinely empty room', async () => {
+    const { occupancyAllowsLevel } = await import('../src/allocation/selection.js')
+    expect(occupancyAllowsLevel(occupancyOf({ physicalPlayers: 0, holds: [], now: 0 }), 42)).toBe(true)
+    expect(occupancyAllowsLevel(occupancyOf({ physicalPlayers: 0, holds: [], now: 0 }), undefined)).toBe(true)
+  })
+
+  it('rejects a room with unknown occupants or a different level', async () => {
+    const { occupancyAllowsLevel } = await import('../src/allocation/selection.js')
+    const unknown = occupancyOf({ physicalPlayers: 1, holds: [{ roomId: 'r1', playerId: 'h1', expiresAt: 10_000 }], now: 0 })
+    expect(occupancyAllowsLevel(unknown, 42)).toBe(false)
+    const other = occupancyOf({ physicalPlayers: 1, holds: [{ roomId: 'r1', playerId: 'h1', levelId: 7, expiresAt: 10_000 }], now: 0 })
+    expect(occupancyAllowsLevel(other, 42)).toBe(false)
+    expect(occupancyAllowsLevel(other, 7)).toBe(true)
   })
 })

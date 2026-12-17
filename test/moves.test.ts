@@ -29,6 +29,7 @@ interface HarnessOptions {
   readonly ackCode?: number
   readonly prepareCode?: number
   readonly commitCode?: number
+  readonly moveOptions?: Partial<typeof OPTIONS>
 }
 
 const build = async (over: HarnessOptions = {}): Promise<Harness> => {
@@ -98,7 +99,7 @@ const build = async (over: HarnessOptions = {}): Promise<Harness> => {
         sendOk: () => Effect.die(new Error('not used')),
       }
 
-      const moves = yield* makeMoves(OPTIONS, { rooms, nodes, commands, endpoints, debugLog, metrics })
+      const moves = yield* makeMoves({ ...OPTIONS, ...over.moveOptions }, { rooms, nodes, commands, endpoints, debugLog, metrics })
       return { rooms, nodes, moves }
     }),
   )
@@ -292,5 +293,57 @@ describe('identities', () => {
     const second = nextMoveId(1_001)
     expect(first).not.toBe(second)
     expect(first.startsWith('move-')).toBe(true)
+  })
+})
+
+describe('target capacity, composition and reservation lifecycle', () => {
+  it('rejects a target that filled up after planning with NO_CAPACITY', async () => {
+    const harness = await build()
+    await Effect.runPromise(
+      harness.rooms.putRoom({
+        roomId: 'r2',
+        nodeId: 'n2',
+        advertisedHost: '1.2.3.4',
+        udpPort: 7001,
+        isDomainHost: false,
+        physicalPlayers: 8,
+        version: 2,
+      }),
+    )
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe(ResultCode.NO_CAPACITY)
+    expect(harness.sent.some((entry) => entry.command === 'move.commit')).toBe(false)
+    expect(harness.sent.some((entry) => entry.command === 'move.cancel')).toBe(true)
+  })
+
+  it('rejects a target whose level composition changed after planning', async () => {
+    const harness = await build()
+    await Effect.runPromise(
+      harness.rooms.putPlayer({
+        playerId: 'other',
+        roomId: 'r2',
+        nodeId: 'n2',
+        sessionId: 'so',
+        lvSeq: 1,
+        level: 7,
+      }),
+    )
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.code).toBe(ResultCode.STALE_PLAN)
+    expect(harness.sent.some((entry) => entry.command === 'move.commit')).toBe(false)
+  })
+
+  it('renews the target reservation while waiting for arrival and cancels on expiry', async () => {
+    const harness = await build({
+      moveOptions: { reservationTtlMs: 300, prepareTimeoutMs: 500, arrivalTimeoutMs: 1_000 },
+    })
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    await new Promise((resolve) => setTimeout(resolve, 280))
+    await running
+    const prepares = harness.sent.filter((entry) => entry.command === 'move.prepare')
+    expect(prepares.length).toBeGreaterThanOrEqual(2)
+    expect(harness.sent.some((entry) => entry.command === 'move.cancel')).toBe(true)
   })
 })

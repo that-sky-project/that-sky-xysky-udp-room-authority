@@ -69,6 +69,7 @@ export interface RoomWrite {
   readonly udpPort: number
   readonly isDomainHost: boolean
   readonly physicalPlayers: number
+  readonly reservedSlots?: number | undefined
   readonly version: number
   readonly epoch?: number | undefined
   readonly draining?: boolean | undefined
@@ -262,6 +263,10 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
     const putRoom: RoomStoreShape['putRoom'] = (write) =>
       Ref.modify(ref, (state: StoreState): readonly [RoomSnapshot | undefined, StoreState] => {
         if (!isValidPlayerCount(write.physicalPlayers)) return [undefined, state]
+        if (write.reservedSlots !== undefined &&
+          (!Number.isSafeInteger(write.reservedSlots) || write.reservedSlots < 0 || write.reservedSlots > ROOM_CAPACITY)) {
+          return [undefined, state]
+        }
         if (!Number.isSafeInteger(write.version) || write.version < 0) return [undefined, state]
         const previous = state.rooms.get(write.roomId)
         if (previous !== undefined) {
@@ -278,6 +283,7 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
           udpPort: write.udpPort,
           isDomainHost: write.isDomainHost,
           physicalPlayers: Math.min(ROOM_CAPACITY, write.physicalPlayers),
+          reservedSlots: Math.min(ROOM_CAPACITY, write.reservedSlots ?? previous?.reservedSlots ?? 0),
           version: write.version,
           epoch: write.epoch ?? previous?.epoch ?? 0,
           revision: state.revision + 1,
@@ -407,7 +413,7 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
         const state = yield* Ref.get(ref)
         const snapshot = state.rooms.get(roomId)
         if (snapshot === undefined) return undefined
-        const base = occupancyOf({ physicalPlayers: snapshot.physicalPlayers, holds, now })
+        const base = occupancyOf({ physicalPlayers: snapshot.physicalPlayers, reservedSlots: snapshot.reservedSlots, holds, now })
         const levels = new Set<number>(base.levels)
         let unknown = base.unknownLevels
         const ids = state.byRoom.get(roomId)

@@ -39,6 +39,8 @@ export const DEFAULT_ACTIVITY_WEIGHTS: ActivityWeights = {
 /** One player's observation, reduced to what the model needs. */
 export interface ActivityPlayer {
   readonly playerId: string
+  /** Level this player is on; bonds only count between same-level players. */
+  readonly levelId?: number | undefined
   readonly receivedAt: number
   /** When the node last observed this player's state. */
   readonly stateAt?: number | undefined
@@ -185,6 +187,11 @@ const averagePairwise = (
       const a = players[i]
       const b = players[j]
       if (a === undefined || b === undefined) continue
+      // Bond/cohesion only exists between players on the same level. A room
+      // can temporarily hold two levels while isolation is pending; an
+      // affinity across those levels must not make the room look cohesive or
+      // keep a player glued to somebody who lives in another map.
+      if (a.levelId !== undefined && b.levelId !== undefined && a.levelId !== b.levelId) continue
       total += measure(a, b)
       count += 1
     }

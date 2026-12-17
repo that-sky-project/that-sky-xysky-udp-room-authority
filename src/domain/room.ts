@@ -19,6 +19,8 @@ export interface RoomSnapshot {
   readonly isDomainHost: boolean
   /** Players a node reports as physically present. */
   readonly physicalPlayers: number
+  /** Seats the node reports as reserved but not yet physically occupied. */
+  readonly reservedSlots: number
   /** Mirror revision this snapshot was built from. */
   readonly version: number
   /**

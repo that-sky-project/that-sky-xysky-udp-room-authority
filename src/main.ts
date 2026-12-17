@@ -98,6 +98,7 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
           clusterSplitPenalty: config.move.clusterSplitPenalty,
           levelChangeCooldownMs: config.move.levelChangeCooldownMs,
           joinSettleMs: config.move.joinSettleMs,
+          remigrateCooldownMs: config.move.remigrateCooldownMs,
           isolationMinPlayers: config.move.levelIsolationMinLevelPlayers,
           isolationMinAdvantage: 0,
           sparseRoomThreshold: config.move.levelIsolationSparseRoomThreshold,

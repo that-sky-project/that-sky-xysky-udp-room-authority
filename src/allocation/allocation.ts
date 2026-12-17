@@ -10,6 +10,7 @@ import { AllocationHolds, type AllocationHoldsShape } from './holds.js'
 import { EndpointResolver, type EndpointResolverShape } from './endpoint-resolver.js'
 import {
   DEFAULT_WEIGHTS,
+  occupancyAllowsLevel,
   selectRoom,
   type PolicyWeights,
   type SelectionCandidate,
@@ -195,7 +196,13 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
           udpPort: room.udpPort,
         })
         const current = yield* deps.rooms.room(room.roomId)
-        if (current === undefined || current.revision !== room.revision) {
+        if (
+          current === undefined ||
+          current.nodeId !== room.nodeId ||
+          current.epoch !== room.epoch ||
+          current.advertisedHost !== room.advertisedHost ||
+          current.udpPort !== room.udpPort
+        ) {
           return yield* fail('room changed while its address was resolved', ResultCode.STALE_PLAN)
         }
         return endpoint
@@ -279,6 +286,30 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
           const health = yield* deps.nodes.node(room.nodeId)
           if (health === undefined || health.connectedAt !== epoch) {
             return yield* fail('node reconnected while its address was resolved', ResultCode.STALE_PLAN)
+          }
+          // A room can fill while DNS is resolved (or while another request
+          // reserves it). Re-check real availability instead of comparing the
+          // telemetry-bumped revision, which rejected valid attempts every
+          // time a routine frame landed in the middle.
+          const currentRoom = yield* deps.rooms.room(room.roomId)
+          if (
+            currentRoom === undefined ||
+            currentRoom.nodeId !== room.nodeId ||
+            currentRoom.epoch !== room.epoch ||
+            currentRoom.advertisedHost !== room.advertisedHost ||
+            currentRoom.udpPort !== room.udpPort
+          ) {
+            return yield* fail('room changed while its address was resolved', ResultCode.STALE_PLAN)
+          }
+          const liveHolds = yield* deps.holds.outstanding(Date.now())
+          const otherHolds = liveHolds.filter((hold) => hold.playerId !== request.playerId)
+          const currentOccupancy = yield* deps.rooms.occupancy(room.roomId, otherHolds, Date.now())
+          if (
+            currentOccupancy === undefined ||
+            currentOccupancy.available < 1 ||
+            !occupancyAllowsLevel(currentOccupancy, request.level)
+          ) {
+            return yield* fail('selected room is no longer available', ResultCode.NO_CAPACITY)
           }
 
           const ack = yield* deps.commands.send({
