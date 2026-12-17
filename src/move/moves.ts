@@ -163,6 +163,15 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
   Effect.gen(function* () {
     const { rooms, nodes, commands, endpoints, debugLog, metrics } = deps
     const transactions = yield* Ref.make<ReadonlyMap<string, MoveTransaction>>(new Map())
+    /**
+     * Target reservation details for each move that successfully prepared.
+     * Kept so a transaction that ends outside the execute waiter (sweep,
+     * failed result event, terminal settle) still releases the target hold.
+     */
+    const preparedHolds = new Map<string, {
+      readonly target: { readonly nodeId: string; readonly roomId: string }
+      readonly ackData: Readonly<Record<string, unknown>> | undefined
+    }>()
 
     const update = (
       moveId: string,
@@ -215,6 +224,13 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
             left: [...next.left],
             failed: [...next.failed],
           })
+          if (final === 'failed') {
+            yield* releaseHold(next)
+          } else {
+            // Completion consumes the target reservation; it must not be
+            // cancelled afterwards.
+            preparedHolds.delete(transaction.moveId)
+          }
         }
         return next ?? transaction
       })
@@ -372,6 +388,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         yield* update(transaction.moveId, (current) =>
           moved(current, { preparedAt, deliveryDeadline }),
         )
+        preparedHolds.set(transaction.moveId, { target, ackData: prepared.success.data })
 
         // 2. Resolve the destination to an IPv4 address, then re-validate the
         // target against the facts that actually matter for this move.
@@ -553,7 +570,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
               if (resolved.status !== 'completed') {
                 // A move that failed after prepare must release the target
                 // seats it reserved, not leave them held until TTL expiry.
-                yield* cancelHold(resolved, target, ackData)
+                yield* releaseHold(resolved)
               }
               return resolved.status === 'completed'
                 ? { kind: 'complete', transaction: resolved }
@@ -570,7 +587,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
               )
               yield* metrics.increment('moves', [resolved.reason, 'failed'])
               yield* record('move', 'move.expired', `move ${resolved.moveId} expired`, resolved)
-              yield* cancelHold(resolved, target, ackData)
+              yield* releaseHold(resolved)
               return { kind: 'failed', transaction: resolved, reason: 'move deadline passed' }
             }
             yield* renew(resolved)
@@ -582,6 +599,29 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
 
     /** Tell the target to drop a reservation the move never used. */
     const cancelHold = (
+      transaction: MoveTransaction,
+      target: { readonly nodeId: string; readonly roomId: string },
+      ackData: Readonly<Record<string, unknown>> | undefined,
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        preparedHolds.delete(transaction.moveId)
+        yield* sendCancel(transaction, target, ackData)
+      })
+
+    /**
+     * Release the target hold for a transaction that reached a terminal,
+     * non-completed state outside the execute waiter. Idempotent: the hold
+     * record is consumed so the cancel is sent at most once.
+     */
+    const releaseHold = (transaction: MoveTransaction): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const hold = preparedHolds.get(transaction.moveId)
+        if (hold === undefined) return
+        preparedHolds.delete(transaction.moveId)
+        yield* sendCancel(transaction, hold.target, hold.ackData)
+      })
+
+    const sendCancel = (
       transaction: MoveTransaction,
       target: { readonly nodeId: string; readonly roomId: string },
       ackData: Readonly<Record<string, unknown>> | undefined,
@@ -626,7 +666,10 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           const status = failed.size >= value.playerIds.length ? 'failed' : value.status
           return moved(value, { failed: [...failed], status })
         })
-        if (next !== undefined) yield* settle(next)
+        if (next !== undefined) {
+          yield* settle(next)
+          if (next.status === 'failed') yield* releaseHold(next)
+        }
       })
 
     const noteCompleted: MovesShape['noteCompleted'] = (input) =>
@@ -680,6 +723,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           )
           yield* metrics.increment('moves', [transaction.reason, 'failed'])
           yield* record('move', 'move.expired', `move ${transaction.moveId} expired`, transaction)
+          yield* releaseHold(transaction)
           expired += 1
         }
         // Drop long-resolved transactions so the map does not grow forever.

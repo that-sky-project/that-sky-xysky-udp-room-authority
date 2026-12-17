@@ -252,6 +252,38 @@ export const makeRuntime = (deps: RuntimeDeps) =>
                 }),
               )
               yield* deps.gateway.close(session.nodeId, 'socket closed')
+              // Reclaim the rooms this node owned only after the configured
+              // grace window. A short socket blip must not erase the mirror
+              // (the node keeps running and reconnects with the same node id);
+              // a node that never returns must not leave phantom rooms that the
+              // allocator and planner can select for hours.
+              const grace = config.nodes.graceMs
+              setTimeout(() => {
+                void Effect.runPromise(
+                  Effect.gen(function* () {
+                    // A node that reconnected within the grace window owns its
+                    // rooms again; never reclaim them underneath it.
+                    const health = deps.nodes === undefined
+                      ? undefined
+                      : yield* deps.nodes.node(session.nodeId)
+                    if (health !== undefined && health.connected) return
+                    const rooms = yield* deps.http.rooms.rooms()
+                    const orphaned = rooms.filter((room) => room.nodeId === session.nodeId)
+                    for (const room of orphaned) {
+                      yield* deps.http.rooms.removeRoom(room.roomId)
+                      yield* deps.http.telemetry.forget(room.roomId)
+                    }
+                    if (orphaned.length > 0) {
+                      yield* deps.debugLog.record({
+                        category: 'room',
+                        event: 'room.reclaimed',
+                        message: `reclaimed ${orphaned.length} room(s) from disconnected node ${session.nodeId}`,
+                        nodeId: session.nodeId,
+                      })
+                    }
+                  }),
+                ).catch(() => undefined)
+              }, grace).unref()
             }),
           )
         })

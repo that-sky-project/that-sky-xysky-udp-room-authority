@@ -39,7 +39,7 @@ interface Harness {
 
 const build = async (
   over: Partial<MoveSchedulerOptions> = {},
-  extra: { executeDelayMs?: number } = {},
+  extra: { executeDelayMs?: number; connectedNodes?: ReadonlySet<string> } = {},
 ): Promise<Harness> => {
   const executed: Array<ExecuteMoveInput> = []
   const deps = await Effect.runPromise(
@@ -78,7 +78,11 @@ const build = async (
         list: () => Effect.succeed([]),
         sweep: () => Effect.succeed(0),
       }
-      const scheduler = yield* makeMoveScheduler({ ...OPTIONS, ...over }, { rooms, telemetry, moves, debugLog })
+      const connected = extra.connectedNodes
+      const nodes = connected === undefined
+        ? undefined
+        : { node: (nodeId: string) => Effect.succeed({ nodeId, connected: connected.has(nodeId), connectedAt: 1 }) }
+      const scheduler = yield* makeMoveScheduler({ ...OPTIONS, ...over }, { rooms, telemetry, moves, debugLog, ...(nodes === undefined ? {} : { nodes }) })
       return { rooms, telemetry, debugLog, scheduler }
     }),
   )
@@ -551,5 +555,22 @@ describe('target capacity and oscillation guards', () => {
     // that p1 moved and must not move it again inside the cooldown.
     expect(await harness.run(now + 1_000)).toBe(0)
     expect(harness.executed).toHaveLength(1)
+  })
+})
+
+describe('node liveness guards', () => {
+  it('does not plan moves for rooms owned by a disconnected node', async () => {
+    const harness = await build({}, { connectedNodes: new Set(['n2']) })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* seedRoom(harness, 'r1', 'n1', [
+          { playerId: 'p1', level: 1 },
+          { playerId: 'p2', level: 2 },
+        ])
+        yield* seedRoom(harness, 'r2', 'n2', [])
+      }),
+    )
+    expect(await harness.run(Date.now())).toBe(0)
+    expect(harness.executed).toEqual([])
   })
 })

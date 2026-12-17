@@ -109,7 +109,7 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
         maxAttemptsPerCycle: config.move.maxAttempts,
         maxCycleMs: config.move.maxCycleMs,
       },
-      { rooms, telemetry, moves, debugLog },
+      { rooms, telemetry, moves, debugLog, nodes },
     )
     const allocation = yield* makeAllocation(
       {

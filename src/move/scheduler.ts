@@ -55,6 +55,8 @@ export interface SchedulerDeps {
   readonly telemetry: TelemetryStoreShape
   readonly moves: MovesShape
   readonly debugLog: DebugLogShape
+  /** Optional liveness source; when present rooms on disconnected nodes are not planned. */
+  readonly nodes?: { readonly node: (nodeId: string) => Effect.Effect<{ readonly nodeId: string; readonly connected: boolean; readonly connectedAt: number } | undefined> }
 }
 
 export interface StabilityEntry {
@@ -136,6 +138,12 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
           // its roster may be stale, so planning must not act on it until a
           // snapshot restores the thread.
           if (gapped.has(room.roomId)) continue
+          // Rooms on a disconnected node cannot execute a move; planning one
+          // would only produce a dead transaction and noise.
+          if (deps.nodes !== undefined) {
+            const health = yield* deps.nodes.node(room.nodeId)
+            if (health === undefined || !health.connected) continue
+          }
           const locations = yield* rooms.playersIn(room.roomId)
           const roster = yield* telemetry.roster(room.roomId)
           const settled = yield* telemetry.timestamps(room.roomId)

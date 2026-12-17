@@ -347,3 +347,33 @@ describe('target capacity, composition and reservation lifecycle', () => {
     expect(harness.sent.some((entry) => entry.command === 'move.cancel')).toBe(true)
   })
 })
+
+describe('terminal hold release outside the execute waiter', () => {
+  it('releases the target hold when a failed result settles after commit', async () => {
+    const harness = await build({ moveOptions: { reservationTtlMs: 30_000, prepareTimeoutMs: 500, arrivalTimeoutMs: 1_000 } })
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    const active = await Effect.runPromise(harness.moves.active())
+    const moveId = active[0]?.moveId ?? ''
+    await Effect.runPromise(
+      harness.moves.noteMoveResult({
+        moveId,
+        accepted: false,
+        movedPlayerIds: [],
+        failedPlayerIds: ['p1'],
+      }),
+    )
+    const outcome = await running
+    expect(outcome.ok).toBe(true)
+    expect(harness.sent.filter((entry) => entry.command === 'move.cancel')).toHaveLength(1)
+  })
+
+  it('releases the target hold when sweep expires a prepared move', async () => {
+    const harness = await build({ moveOptions: { reservationTtlMs: 30_000, prepareTimeoutMs: 500, arrivalTimeoutMs: 1_000 } })
+    const running = harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    await Effect.runPromise(harness.moves.sweep(Date.now() + 60_000))
+    await running
+    expect(harness.sent.filter((entry) => entry.command === 'move.cancel')).toHaveLength(1)
+  })
+})
