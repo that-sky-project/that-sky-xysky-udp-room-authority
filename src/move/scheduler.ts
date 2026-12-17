@@ -110,14 +110,21 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
     const buildView = (now: number): Effect.Effect<PlanningView> =>
       Effect.gen(function* () {
         const listed = yield* rooms.rooms()
+        const gapped = new Set(yield* telemetry.gapRooms())
         const planRooms: PlanRoom[] = []
         for (const room of listed) {
+          // A room whose mirror lost the sequence chain is an approximation:
+          // its roster may be stale, so planning must not act on it until a
+          // snapshot restores the thread.
+          if (gapped.has(room.roomId)) continue
           const locations = yield* rooms.playersIn(room.roomId)
           const roster = yield* telemetry.roster(room.roomId)
+          const settled = yield* telemetry.timestamps(room.roomId)
           const players: PlannablePlayer[] = locations
             .filter((location) => location.leavingAt === undefined)
             .map((location) => {
               const observation = roster.get(location.playerId)
+              const stamps = settled.get(location.playerId)
               const level =
                 location.level ??
                 (observation?.levelId !== undefined && observation.levelId > 0
@@ -135,6 +142,8 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
                 ...(sessionId === undefined ? {} : { sessionId }),
                 ...(lvSeq === undefined ? {} : { lvSeq }),
                 ...(level === undefined ? {} : { levelId: level }),
+                ...(stamps === undefined ? {} : { roomJoinedAt: stamps.roomJoinedAt }),
+                ...(stamps?.levelChangedAt === undefined ? {} : { levelChangedAt: stamps.levelChangedAt }),
                 status: observation?.status ?? 'ACTIVE',
               } satisfies PlannablePlayer
             })

@@ -1,0 +1,6 @@
+# pnpm workspace config for this single-package project.
+# The git-hosted protocol package builds its dist on install (prepare), so pnpm
+# must be allowed to run that build script.
+allowBuilds:
+  '@that-sky/qwd-protocol': true
+  '@that-sky/qwd-protocol@https://codeload.github.com/that-sky-project/that-sky-qwd-protocol/tar.gz/8456a5c1a8246cbfcc141e7bbc45bf5998f4fc8e': true

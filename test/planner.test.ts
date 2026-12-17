@@ -259,6 +259,30 @@ describe('isolation', () => {
     const targets = plans.map((plan) => plan.targetRoomId)
     expect(new Set(targets).size).toBe(targets.length)
   })
+
+  it('moves a hard-bonded pair together', () => {
+    const a = player({ playerId: 'p1', levelId: 1 })
+    const b = player({ playerId: 'p2', levelId: 1 })
+    ;(a as { affinity?: Record<string, number> }).affinity = { p2: 1 }
+    const source = room({
+      roomId: 'r1',
+      players: [a, b, player({ playerId: 'p3', levelId: 2 }), player({ playerId: 'p4', levelId: 2 }), player({ playerId: 'p5', levelId: 2 })],
+    })
+    const plans = planIsolation(source, [target(room({ roomId: 'r2' }))], OPTIONS, NOW)
+    expect(plans).toHaveLength(1)
+    expect(plans[0]?.playerIds.slice().sort()).toEqual(['p1', 'p2'])
+  })
+
+  it('does not plan a move that would leave a bonded peer behind', () => {
+    const a = player({ playerId: 'p1', levelId: 1 })
+    const b = player({ playerId: 'p2', levelId: 2 })
+    ;(a as { affinity?: Record<string, number> }).affinity = { p2: 1 }
+    const source = room({ roomId: 'r1', players: [a, b] })
+    // p1 is the minority level but cannot leave without p2, and p2 is the
+    // retained level's only member; the source node would reject either plan.
+    const plans = planIsolation(source, [target(room({ roomId: 'r2' }))], OPTIONS, NOW)
+    expect(plans).toEqual([])
+  })
 })
 
 describe('merge', () => {

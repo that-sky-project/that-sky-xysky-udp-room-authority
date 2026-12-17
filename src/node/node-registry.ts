@@ -42,6 +42,8 @@ export interface NodeHealth {
   readonly roomCount: number
   /** Occupancy the node last reported. */
   readonly load: number
+  /** Last measured ping round-trip time, in milliseconds; 0 until measured. */
+  readonly rttMs: number
 }
 
 export interface NodeRegistryOptions {
@@ -94,6 +96,8 @@ export interface NodeRegistryShape {
   readonly noteBackpressure: (nodeId: string, bytes: number) => Effect.Effect<void>
   readonly noteSuccess: (nodeId: string) => Effect.Effect<void>
   readonly noteFailure: (nodeId: string, now: number) => Effect.Effect<void>
+  /** Record the round-trip time measured by a ping/pong exchange. */
+  readonly noteRtt: (nodeId: string, rttMs: number) => Effect.Effect<void>
   readonly setRoomCount: (nodeId: string, count: number) => Effect.Effect<void>
   /** Report nodes whose heartbeat lapsed. */
   readonly lapsed: (now: number) => Effect.Effect<ReadonlyArray<string>>
@@ -157,6 +161,7 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
             circuitOpenUntil: 0,
             roomCount: previous?.roomCount ?? 0,
             load: previous?.load ?? 0,
+            rttMs: 0,
           }
           return [next, new Map(value).set(input.nodeId, next)]
         })
@@ -212,6 +217,9 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
         }
       })
 
+    const noteRtt: NodeRegistryShape['noteRtt'] = (nodeId, rttMs) =>
+      update(nodeId, (entry) => ({ ...entry, rttMs: Math.max(0, rttMs), lastSeenAt: Date.now() }))
+
     const setRoomCount: NodeRegistryShape['setRoomCount'] = (nodeId, count) =>
       update(nodeId, (entry) => ({ ...entry, roomCount: count }))
 
@@ -234,6 +242,7 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
       noteBackpressure,
       noteSuccess,
       noteFailure,
+      noteRtt,
       setRoomCount,
       lapsed,
     } satisfies NodeRegistryShape

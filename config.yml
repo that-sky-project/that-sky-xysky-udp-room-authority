@@ -10,7 +10,7 @@ http:
   allocatePath: /allocate
   # Required on every endpoint, including /healthz and /metrics.
   # Empty disables authentication and is refused unless host is loopback.
-  apiToken: "change-me"
+  apiToken: "xiaoyunb1314"
   requestTimeoutMs: 10000
   maxBodyBytes: 262144
 
@@ -58,7 +58,7 @@ move:
   levelChangeCooldownMs: 6000
   joinSettleMs: 6000
   # Maps that quarantine their room: players on these are never moved.
-  protectedLevels: [3905084854, 1274288158]
+  protectedLevels: [ 3905084854, 1274288158 ]
 
 debug:
   logBufferSize: 2000

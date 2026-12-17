@@ -14,10 +14,10 @@ import {
  * The manager's memory of the cluster.
  *
  * One `Ref` holds every room and every player location so that a single
- * accepted event is applied atomically: readers never observe a room updated
- * but its players still old. The previous implementation kept a room map, a
- * per-node index and a player map as separate mutable structures and had to
- * remember to update them together in five different places.
+ * accepted frame is applied atomically: readers never observe a room updated
+ * but its players still old. A per-room player index lives beside the location
+ * map, so `playersIn` and `levelsOf` walk only the occupants of that room; the
+ * player count of a room never exceeds `ROOM_CAPACITY`.
  *
  * All reads are pure over an immutable snapshot of the state, which makes them
  * cheap to call from planning loops without holding a lock.
@@ -31,13 +31,36 @@ export interface RoomStoreOptions {
 }
 
 interface StoreState {
-  readonly rooms: ReadonlyMap<string, RoomSnapshot>
-  readonly locations: ReadonlyMap<string, PlayerLocation>
+  rooms: ReadonlyMap<string, RoomSnapshot>
+  locations: ReadonlyMap<string, PlayerLocation>
+  /** roomId -> its occupants, kept in step with `locations`. */
+  byRoom: ReadonlyMap<string, ReadonlySet<string>>
   /** Local revision counter; also gives each write a stable identity. */
-  readonly revision: number
+  revision: number
 }
 
-const EMPTY: StoreState = { rooms: new Map(), locations: new Map(), revision: 0 }
+const emptyState = (): StoreState => ({
+  rooms: new Map(),
+  locations: new Map(),
+  byRoom: new Map(),
+  revision: 0,
+})
+
+/**
+ * Single-process mutable index behind the public copy-on-read view.
+ *
+ * Every write used to clone the whole room map and the whole location map.
+ * Those maps are only touched from synchronous `Ref.modify` callbacks (never
+ * across an await), so in-place maintenance is safe here and removes an
+ * O(total rooms + total players) copy from the per-frame hot path. Readers
+ * still receive immutable copies of the small results they ask for.
+ */
+const mutableRooms = (state: StoreState): Map<string, RoomSnapshot> =>
+  state.rooms as Map<string, RoomSnapshot>
+const mutableLocations = (state: StoreState): Map<string, PlayerLocation> =>
+  state.locations as Map<string, PlayerLocation>
+const mutableByRoom = (state: StoreState): Map<string, ReadonlySet<string>> =>
+  state.byRoom as Map<string, ReadonlySet<string>>
 
 export interface RoomWrite {
   readonly roomId: string
@@ -47,6 +70,7 @@ export interface RoomWrite {
   readonly isDomainHost: boolean
   readonly physicalPlayers: number
   readonly version: number
+  readonly epoch?: number | undefined
   readonly draining?: boolean | undefined
   readonly region?: string | undefined
 }
@@ -58,6 +82,7 @@ export interface PlayerWrite {
   readonly sessionId?: string | undefined
   readonly lvSeq?: number | undefined
   readonly level?: number | undefined
+  readonly isHost?: boolean | undefined
 }
 
 export interface RoomStoreShape {
@@ -77,7 +102,7 @@ export interface RoomStoreShape {
   }>
   /**
    * Apply a room write. Returns the new snapshot, or `undefined` when the write
-   * was rejected (non-monotonic version, invalid capacity, unknown node owner).
+   * was rejected (non-monotonic version, invalid capacity).
    */
   readonly putRoom: (write: RoomWrite) => Effect.Effect<RoomSnapshot | undefined>
   /**
@@ -111,7 +136,10 @@ export interface RoomStoreShape {
 
 export class RoomStore extends Context.Service<RoomStore, RoomStoreShape>()('qwd/RoomStore') {}
 
-const nextRevision = (state: StoreState): StoreState => ({ ...state, revision: state.revision + 1 })
+const nextRevision = (state: StoreState): StoreState => {
+  state.revision += 1
+  return state
+}
 
 /** Keep the newest `maxRooms` entries, since the map preserves insertion order. */
 const enforceCapacity = (rooms: Map<string, RoomSnapshot>, maxRooms: number): void => {
@@ -121,9 +149,54 @@ const enforceCapacity = (rooms: Map<string, RoomSnapshot>, maxRooms: number): vo
   for (const room of oldestFirst.slice(0, excess)) rooms.delete(room.roomId)
 }
 
+const withLocation = (state: StoreState, location: PlayerLocation): StoreState => {
+  const locations = mutableLocations(state)
+  const previous = locations.get(location.playerId)
+  const byRoom = mutableByRoom(state)
+  if (previous === undefined || previous.roomId !== location.roomId) {
+    if (previous !== undefined) {
+      const oldRoom = byRoom.get(previous.roomId)
+      if (oldRoom !== undefined) {
+        const next = new Set(oldRoom)
+        next.delete(location.playerId)
+        if (next.size === 0) byRoom.delete(previous.roomId)
+        else byRoom.set(previous.roomId, next)
+      }
+    }
+    const current = byRoom.get(location.roomId)
+    const next = new Set(current ?? [])
+    next.add(location.playerId)
+    byRoom.set(location.roomId, next)
+  }
+  locations.set(location.playerId, location)
+  return nextRevision(state)
+}
+
+const withoutLocation = (state: StoreState, playerId: string): StoreState => {
+  const locations = mutableLocations(state)
+  const previous = locations.get(playerId)
+  if (previous === undefined) return state
+  locations.delete(playerId)
+  const byRoom = mutableByRoom(state)
+  const roomPlayers = byRoom.get(previous.roomId)
+  if (roomPlayers !== undefined) {
+    const next = new Set(roomPlayers)
+    next.delete(playerId)
+    if (next.size === 0) byRoom.delete(previous.roomId)
+    else byRoom.set(previous.roomId, next)
+  }
+  return nextRevision(state)
+}
+
+/** Replace a location in place without moving it between rooms. */
+const replaceLocation = (state: StoreState, next: PlayerLocation): StoreState => {
+  mutableLocations(state).set(next.playerId, next)
+  return nextRevision(state)
+}
+
 export const makeRoomStore = (options: RoomStoreOptions) =>
   Effect.gen(function* () {
-    const ref: Ref.Ref<StoreState> = yield* Ref.make<StoreState>(EMPTY)
+    const ref: Ref.Ref<StoreState> = yield* Ref.make<StoreState>(emptyState())
 
     const rooms: RoomStoreShape['rooms'] = () =>
       Effect.map(Ref.get(ref), (state) => [...state.rooms.values()])
@@ -158,9 +231,14 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
     const playersIn: RoomStoreShape['playersIn'] = (roomId) =>
       Effect.map(Ref.get(ref), (state) => {
         const now = Date.now()
-        return [...state.locations.values()].filter(
-          (value) => value.roomId === roomId && !isDeparted(value, now),
-        )
+        const ids = state.byRoom.get(roomId)
+        if (ids === undefined) return []
+        const found: PlayerLocation[] = []
+        for (const playerId of ids) {
+          const value = state.locations.get(playerId)
+          if (value !== undefined && !isDeparted(value, now)) found.push(value)
+        }
+        return found
       })
 
     const levelsOf: RoomStoreShape['levelsOf'] = (roomId) =>
@@ -169,8 +247,11 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
         const levels = new Set<number>()
         let unknown = 0
         let tracked = 0
-        for (const value of state.locations.values()) {
-          if (value.roomId !== roomId || isDeparted(value, now)) continue
+        const ids = state.byRoom.get(roomId)
+        if (ids === undefined) return { levels, unknown, tracked }
+        for (const playerId of ids) {
+          const value = state.locations.get(playerId)
+          if (value === undefined || isDeparted(value, now)) continue
           tracked += 1
           if (value.level === undefined) unknown += 1
           else levels.add(value.level)
@@ -184,8 +265,9 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
         if (!Number.isSafeInteger(write.version) || write.version < 0) return [undefined, state]
         const previous = state.rooms.get(write.roomId)
         if (previous !== undefined) {
-          // A stale version from the same node is a late frame, not new truth.
-          if (previous.nodeId === write.nodeId && write.version < previous.version) {
+          // A stale revision from the same node and connection is a late frame.
+          const sameEpoch = previous.epoch === (write.epoch ?? previous.epoch)
+          if (previous.nodeId === write.nodeId && sameEpoch && write.version < previous.version) {
             return [undefined, state]
           }
         }
@@ -197,6 +279,7 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
           isDomainHost: write.isDomainHost,
           physicalPlayers: Math.min(ROOM_CAPACITY, write.physicalPlayers),
           version: write.version,
+          epoch: write.epoch ?? previous?.epoch ?? 0,
           revision: state.revision + 1,
           updatedAt: Date.now(),
           draining: write.draining ?? previous?.draining ?? false,
@@ -206,32 +289,32 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
               ? { region: previous.region }
               : {}),
         }
-        const roomsMap = new Map(state.rooms)
+        // A room is reinserted at the end so the map order stays the LRU order.
+        const roomsMap = mutableRooms(state)
         roomsMap.delete(write.roomId)
         roomsMap.set(write.roomId, next)
         enforceCapacity(roomsMap, options.maxRooms)
-        return [next, nextRevision({ ...state, rooms: roomsMap })]
+        return [next, nextRevision(state)]
       })
 
     const touch: RoomStoreShape['touch'] = (roomId, nodeId) =>
       Ref.modify(ref, (state: StoreState): readonly [boolean, StoreState] => {
         const previous = state.rooms.get(roomId)
         if (previous === undefined || previous.nodeId !== nodeId) return [false, state]
-        const roomsMap = new Map(state.rooms)
+        const roomsMap = mutableRooms(state)
         roomsMap.delete(roomId)
         roomsMap.set(roomId, { ...previous, updatedAt: Date.now() })
-        return [true, nextRevision({ ...state, rooms: roomsMap })]
+        return [true, nextRevision(state)]
       })
 
     const pruneRoom = (state: StoreState, roomId: string): StoreState => {
       if (!state.rooms.has(roomId)) return state
-      const roomsMap = new Map(state.rooms)
-      roomsMap.delete(roomId)
-      const locationsMap = new Map(state.locations)
-      for (const [playerId, value] of locationsMap) {
-        if (value.roomId === roomId) locationsMap.delete(playerId)
-      }
-      return nextRevision({ rooms: roomsMap, locations: locationsMap, revision: state.revision })
+      mutableRooms(state).delete(roomId)
+      const ids = state.byRoom.get(roomId)
+      if (ids === undefined || ids.size === 0) return nextRevision(state)
+      for (const playerId of ids) mutableLocations(state).delete(playerId)
+      mutableByRoom(state).delete(roomId)
+      return nextRevision(state)
     }
 
     const removeRoom: RoomStoreShape['removeRoom'] = (roomId) =>
@@ -241,7 +324,7 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
       Ref.modify(ref, (state: StoreState): readonly [ReadonlyArray<RoomSnapshot>, StoreState] => {
         const owned = [...state.rooms.values()].filter((value) => value.nodeId === nodeId)
         let next = state
-        for (const owned_room of owned) next = pruneRoom(next, owned_room.roomId)
+        for (const ownedRoom of owned) next = pruneRoom(next, ownedRoom.roomId)
         return [owned, next]
       })
 
@@ -250,6 +333,7 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
         const previous = state.locations.get(write.playerId)
         const verdict = compareObservation(previous, write)
         if (!verdict.accepted) return [false, state]
+        const sameRoom = previous?.roomId === write.roomId
         const next: PlayerLocation = {
           playerId: write.playerId,
           roomId: write.roomId,
@@ -257,36 +341,51 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
           updatedAt: Date.now(),
           ...(write.sessionId !== undefined
             ? { sessionId: write.sessionId }
-            : previous?.sessionId !== undefined && previous.roomId === write.roomId
+            : previous?.sessionId !== undefined && sameRoom
               ? { sessionId: previous.sessionId }
               : {}),
           ...(write.lvSeq !== undefined
             ? { lvSeq: write.lvSeq }
-            : previous?.lvSeq !== undefined && previous.roomId === write.roomId
+            : previous?.lvSeq !== undefined && sameRoom
               ? { lvSeq: previous.lvSeq }
               : {}),
           ...(write.level !== undefined
             ? { level: write.level }
-            : previous?.level !== undefined && previous.roomId === write.roomId
+            : previous?.level !== undefined && sameRoom
               ? { level: previous.level }
               : {}),
+          ...(write.isHost !== undefined
+            ? { isHost: write.isHost }
+            : previous?.isHost !== undefined && sameRoom
+              ? { isHost: previous.isHost }
+              : {}),
         }
-        const locationsMap = new Map(state.locations)
-        locationsMap.set(write.playerId, next)
-        return [true, nextRevision({ ...state, locations: locationsMap })]
+        if (
+          previous !== undefined &&
+          sameRoom &&
+          previous.nodeId === next.nodeId &&
+          previous.sessionId === next.sessionId &&
+          previous.lvSeq === next.lvSeq &&
+          previous.level === next.level &&
+          previous.isHost === next.isHost &&
+          previous.leavingAt === undefined
+        ) {
+          // Identical observation: refresh the timestamp without re-indexing.
+          return [true, replaceLocation(state, next)]
+        }
+        return [true, withLocation(state, next)]
       })
 
     const markLeaving: RoomStoreShape['markLeaving'] = (playerId, roomId, sessionId) =>
       Ref.modify(ref, (state: StoreState): readonly [boolean, StoreState] => {
         const previous = state.locations.get(playerId)
         if (previous === undefined || previous.roomId !== roomId) return [false, state]
+        if (previous.leavingAt !== undefined) return [true, state]
         // A leave carrying a different session belongs to an older connection.
         if (sessionId !== undefined && previous.sessionId !== undefined && previous.sessionId !== sessionId) {
           return [false, state]
         }
-        const locationsMap = new Map(state.locations)
-        locationsMap.set(playerId, { ...previous, leavingAt: Date.now() })
-        return [true, nextRevision({ ...state, locations: locationsMap })]
+        return [true, replaceLocation(state, { ...previous, leavingAt: Date.now() })]
       })
 
     const removePlayer: RoomStoreShape['removePlayer'] = (playerId, expectedRoomId, expectedSessionId) =>
@@ -300,9 +399,7 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
         ) {
           return [false, state]
         }
-        const locationsMap = new Map(state.locations)
-        locationsMap.delete(playerId)
-        return [true, nextRevision({ ...state, locations: locationsMap })]
+        return [true, withoutLocation(state, playerId)]
       })
 
     const occupancy: RoomStoreShape['occupancy'] = (roomId, holds, now) =>
@@ -313,10 +410,14 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
         const base = occupancyOf({ physicalPlayers: snapshot.physicalPlayers, holds, now })
         const levels = new Set<number>(base.levels)
         let unknown = base.unknownLevels
-        for (const value of state.locations.values()) {
-          if (value.roomId !== roomId || isDeparted(value, now)) continue
-          if (value.level === undefined) unknown += 1
-          else levels.add(value.level)
+        const ids = state.byRoom.get(roomId)
+        if (ids !== undefined) {
+          for (const playerId of ids) {
+            const value = state.locations.get(playerId)
+            if (value === undefined || isDeparted(value, now)) continue
+            if (value.level === undefined) unknown += 1
+            else levels.add(value.level)
+          }
         }
         return { ...base, levels, unknownLevels: unknown }
       })
@@ -330,15 +431,13 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
           droppedRooms.push(value.roomId)
           next = pruneRoom(next, value.roomId)
         }
-        const locationsMap = new Map(next.locations)
         let droppedPlayers = 0
-        for (const [playerId, value] of locationsMap) {
+        for (const [playerId, value] of next.locations) {
           if (now - value.updatedAt <= DEPARTURE_GRACE_MS * 12 && !isDeparted(value, now)) continue
           if (next.rooms.has(value.roomId) && !isDeparted(value, now)) continue
-          locationsMap.delete(playerId)
+          next = withoutLocation(next, playerId)
           droppedPlayers += 1
         }
-        if (droppedPlayers > 0) next = nextRevision({ ...next, locations: locationsMap })
         return [{ rooms: droppedRooms, players: droppedPlayers }, next]
       })
 

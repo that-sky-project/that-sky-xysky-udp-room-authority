@@ -90,6 +90,8 @@ const start = async (): Promise<Wiring> =>
         moves,
         pending,
         debugLog,
+        nodes,
+        metrics,
         auth,
         http: { allocation, rooms, telemetry, nodes, metrics, endpoints, debugLog, moves },
       })
@@ -123,13 +125,47 @@ const post = (wiring: Wiring, path: string, body: unknown, token: string | null 
 /** Open a node socket and wait for the handshake to settle. */
 const connectNode = (wiring: Wiring, nodeId: string, token: string | null = TOKEN): Promise<WebSocket> =>
   new Promise((resolve, reject) => {
-    const url = `${wiring.wsUrl}?v=1&node=${nodeId}`
+    const url = `${wiring.wsUrl}?v=2&node=${nodeId}`
     const socket = new WebSocket(url, {
       headers: token === null ? {} : { authorization: `Bearer ${token}` },
     })
     socket.once('open', () => resolve(socket))
     socket.once('unexpected-response', (_request, response) => reject(new Error(`status ${response.statusCode}`)))
     socket.once('error', reject)
+  })
+
+const occupancy = (physicalPlayers: number, activePlayers = physicalPlayers, version = 1) => ({
+  capacity: 8,
+  physicalPlayers,
+  activePlayers,
+  reservedSlots: 0,
+  version,
+})
+
+/** A hello announcing a room on this socket. */
+const hello = (roomId: string, udpHost: string, udpPort: number): string =>
+  JSON.stringify({ _tag: 'hello', v: 2, roomId, udpHost, udpPort })
+
+/** A snapshot establishing the mirror for a room. */
+const snapshot = (
+  roomId: string,
+  udpHost: string,
+  udpPort: number,
+  seq: number,
+  players: ReadonlyArray<Record<string, unknown>> = [],
+): string =>
+  JSON.stringify({
+    _tag: 'snapshot',
+    v: 2,
+    seq,
+    state: {
+      roomId,
+      udpHost,
+      udpPort,
+      occupancy: occupancy(players.length, players.length, seq),
+      players,
+      timestamp: Date.now(),
+    },
   })
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -174,20 +210,8 @@ describe('end-to-end', () => {
   it('advertises a room and allocates it to a player', async () => {
     const socket = await connectNode(wiring, 'n2')
     await delay(50)
-    socket.send(
-      JSON.stringify({
-        v: 1,
-        event: {
-          _tag: 'room.created',
-          roomId: 'room-1',
-          udpHost: '10.0.0.5',
-          udpPort: 7777,
-          capacity: 8,
-          players: 0,
-          version: 1,
-        },
-      }),
-    )
+    socket.send(hello('room-1', '10.0.0.5', 7777))
+    socket.send(snapshot('room-1', '10.0.0.5', 7777, 1))
     await delay(100)
 
     const response = await post(wiring, '/allocate', { playerId: 'player-1', level: 42 })
@@ -204,41 +228,11 @@ describe('end-to-end', () => {
   it('records a telemetry frame and exposes the room', async () => {
     const socket = await connectNode(wiring, 'n3')
     await delay(50)
+    socket.send(hello('room-2', '10.0.0.6', 7778))
     socket.send(
-      JSON.stringify({
-        v: 1,
-        event: {
-          _tag: 'room.created',
-          roomId: 'room-2',
-          udpHost: '10.0.0.6',
-          udpPort: 7778,
-          capacity: 8,
-          players: 1,
-          version: 1,
-        },
-      }),
-    )
-    socket.send(
-      JSON.stringify({
-        v: 1,
-        event: {
-          _tag: 'room.telemetry',
-          telemetry: {
-            roomId: 'room-2',
-            seq: 1,
-            kind: 'full',
-            players: [
-              { playerId: 'player-2', sessionId: 'session-1', lvSeq: 1, status: 'ACTIVE', levelId: 42 },
-            ],
-            physicalPlayers: 1,
-            activePlayers: 1,
-            reservedSlots: 0,
-            capacity: 8,
-            version: 1,
-            timestamp: Date.now(),
-          },
-        },
-      }),
+      snapshot('room-2', '10.0.0.6', 7778, 1, [
+        { playerId: 'player-2', sessionId: 'session-1', lvSeq: 1, status: 'ACTIVE', levelId: 42 },
+      ]),
     )
     await delay(150)
 
@@ -254,7 +248,7 @@ describe('end-to-end', () => {
     const socket = await connectNode(wiring, 'n4')
     await delay(50)
     socket.send('not json at all')
-    socket.send(JSON.stringify({ v: 1, nonsense: true }))
+    socket.send(JSON.stringify({ _tag: 'explosion', v: 2, nonsense: true }))
     await delay(100)
     expect(socket.readyState).toBe(WebSocket.OPEN)
 
@@ -272,13 +266,18 @@ describe('end-to-end', () => {
 
     const answered = new Set<number>()
     socket.on('message', (data) => {
-      const frame = JSON.parse(data.toString()) as { id?: number; cmd?: { _tag?: string } | string }
-      const tag = typeof frame.cmd === 'string' ? frame.cmd : frame.cmd?._tag
-      if (typeof frame.id !== 'number' || tag !== 'room.reserve' || answered.has(frame.id)) return
+      const frame = JSON.parse(data.toString()) as {
+        _tag?: string
+        id?: number
+        op?: { _tag?: string } | string
+      }
+      const tag = typeof frame.op === 'string' ? frame.op : frame.op?._tag
+      if (frame._tag !== 'command' || typeof frame.id !== 'number' || tag !== 'room.reserve' || answered.has(frame.id)) return
       answered.add(frame.id)
       socket.send(
         JSON.stringify({
-          v: 1,
+          _tag: 'ack',
+          v: 2,
           id: frame.id,
           code: ResultCode.OK,
           data: {
@@ -295,20 +294,8 @@ describe('end-to-end', () => {
       )
     })
 
-    socket.send(
-      JSON.stringify({
-        v: 1,
-        event: {
-          _tag: 'room.created',
-          roomId: 'room-ack',
-          udpHost: '10.0.0.9',
-          udpPort: 7781,
-          capacity: 8,
-          players: 0,
-          version: 1,
-        },
-      }),
-    )
+    socket.send(hello('room-ack', '10.0.0.9', 7781))
+    socket.send(snapshot('room-ack', '10.0.0.9', 7781, 1))
     await delay(150)
 
     const cluster = (await (await get(wiring, '/debug/cluster')).json()) as {
@@ -335,5 +322,125 @@ describe('end-to-end', () => {
     const response = await get(wiring, '/metrics')
     expect(response.status).toBe(200)
     expect(await response.text()).toContain('# TYPE qwd_rooms gauge')
+  })
+})
+
+describe('control plane v2 mirror', () => {
+  let wiring: Wiring
+
+  beforeAll(async () => {
+    wiring = await start()
+  })
+
+  afterAll(async () => {
+    await Effect.runPromise(wiring.runtime.stop)
+  })
+
+  const room = async (roomId: string) => {
+    const body = (await (await get(wiring, '/debug/cluster')).json()) as {
+      data: { nodes: Array<{ rooms: Array<{ roomId: string; players: Array<{ playerId: string }> }> }> }
+    }
+    return body.data.nodes.flatMap((node) => node.rooms).find((entry) => entry.roomId === roomId)
+  }
+
+  it('applies a snapshot and then contiguous deltas', async () => {
+    const socket = await connectNode(wiring, 'm1')
+    socket.send(hello('room-delta', '10.0.1.1', 7801))
+    socket.send(
+      snapshot('room-delta', '10.0.1.1', 7801, 1, [
+        { playerId: 'p1', sessionId: 's1', lvSeq: 1, status: 'ACTIVE', levelId: 42 },
+        { playerId: 'p2', sessionId: 's2', lvSeq: 1, status: 'ACTIVE', levelId: 42 },
+      ]),
+    )
+    socket.send(
+      JSON.stringify({
+        _tag: 'delta',
+        v: 2,
+        roomId: 'room-delta',
+        baseSeq: 1,
+        seq: 2,
+        upsert: [{ playerId: 'p2', sessionId: 's2', lvSeq: 2, status: 'ACTIVE', levelId: 43 }],
+        remove: ['p1'],
+        occupancy: occupancy(1, 1, 2),
+        timestamp: Date.now(),
+      }),
+    )
+    await delay(150)
+    const state = await Effect.runPromise(
+      Effect.gen(function* () {
+        const nodes = yield* Effect.tryPromise({
+          try: () => get(wiring, '/players/p2/room').then((response) => response.json()),
+          catch: (error) => error,
+        })
+        return nodes
+      }),
+    )
+    const lookup = state as { data: { roomId: string; level: number } }
+    expect(lookup.data.roomId).toBe('room-delta')
+    expect(lookup.data.level).toBe(43)
+    const gone = await get(wiring, '/players/p1/room')
+    expect(gone.status).toBe(404)
+    socket.close()
+  })
+
+  it('asks the node to resync when a delta breaks the sequence', async () => {
+    const socket = await connectNode(wiring, 'm2')
+    const resyncRequests: Array<{ roomId?: string; reason?: string }> = []
+    socket.on('message', (data) => {
+      const frame = JSON.parse(data.toString()) as { _tag?: string; op?: { _tag?: string; roomId?: string; reason?: string } }
+      if (frame._tag === 'command' && frame.op?._tag === 'room.resync') resyncRequests.push(frame.op)
+    })
+    socket.send(hello('room-gap', '10.0.1.2', 7802))
+    socket.send(snapshot('room-gap', '10.0.1.2', 7802, 1, []))
+    // A delta on top of a base the manager never accepted.
+    socket.send(
+      JSON.stringify({
+        _tag: 'delta',
+        v: 2,
+        roomId: 'room-gap',
+        baseSeq: 5,
+        seq: 6,
+        upsert: [{ playerId: 'ghost', sessionId: 'sg', lvSeq: 1, status: 'ACTIVE', levelId: 42 }],
+        remove: [],
+        occupancy: occupancy(1, 1, 6),
+        timestamp: Date.now(),
+      }),
+    )
+    await delay(150)
+    expect(resyncRequests).toContainEqual(expect.objectContaining({ roomId: 'room-gap' }))
+    // The gap is visible and the room is not trusted until a snapshot arrives.
+    const metrics = await (await get(wiring, '/metrics')).text()
+    expect(metrics).toContain('qwd_mirror_resync_total 1')
+    // A fresh snapshot at a new baseline clears the gap.
+    socket.send(
+      snapshot('room-gap', '10.0.1.2', 7802, 10, [
+        { playerId: 'ghost', sessionId: 'sg', lvSeq: 1, status: 'ACTIVE', levelId: 42 },
+      ]),
+    )
+    await delay(150)
+    const found = await room('room-gap')
+    expect(found?.players.map((player) => player.playerId)).toEqual(['ghost'])
+    socket.close()
+  })
+
+  it('measures node round-trip time from ping/pong', async () => {
+    const socket = await connectNode(wiring, 'm3')
+    let probe: { _tag?: string; id?: number; at?: number } | undefined
+    socket.on('message', (data) => {
+      const frame = JSON.parse(data.toString()) as { _tag?: string; id?: number; at?: number }
+      if (frame._tag === 'ping') {
+        probe = frame
+        socket.send(JSON.stringify({ _tag: 'pong', v: 2, id: frame.id, echo: frame.at, nodeNow: Date.now() }))
+      }
+    })
+    socket.send(hello('room-rtt', '10.0.1.3', 7803))
+    socket.send(snapshot('room-rtt', '10.0.1.3', 7803, 1, []))
+    const deadline = Date.now() + 6_000
+    while (probe === undefined && Date.now() < deadline) await delay(50)
+    expect(probe).toBeDefined()
+    await delay(100)
+    const metrics = await (await get(wiring, '/metrics')).text()
+    expect(metrics).toMatch(/qwd_node_rtt_ms\{node="m3"\} \d+/)
+    socket.close()
   })
 })

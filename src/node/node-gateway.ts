@@ -1,5 +1,5 @@
 import { Context, Effect, Layer, Ref } from 'effect'
-import { ResultCode, NODE_ID_PATTERN } from '@that-sky/qwd-protocol'
+import { PROTOCOL_VERSION, ResultCode, NODE_ID_PATTERN, type AckFrame, type NodeFrame } from '@that-sky/qwd-protocol'
 import { CommandError } from '../node/pending-commands.js'
 import { NodeRegistry, type NodeRegistryShape } from '../node/node-registry.js'
 import { NodeWriters, type NodeWritersShape, type NodeWriter } from '../node/node-commands.js'
@@ -39,24 +39,18 @@ export interface NodeGatewayHandlers {
   /** An ack frame, already parsed and shape-checked. */
   readonly onAck: (input: {
     readonly session: NodeSession
-    readonly ack: {
-      readonly v: 1
-      readonly id: number
-      readonly code: number
-      readonly message?: string | undefined
-      readonly data?: Readonly<Record<string, unknown>> | undefined
-    }
+    readonly ack: AckFrame
   }) => Effect.Effect<void>
-  /** A node event that failed its schema check; the caller reports the reason. */
+  /** A node frame that failed its schema check; the caller reports the reason. */
   readonly onInvalid: (input: {
     readonly session: NodeSession
     readonly reason: string
     readonly raw: unknown
   }) => Effect.Effect<void>
-  /** A node event that passed its schema check. */
-  readonly onEvent: (input: {
+  /** A node frame that passed its schema check. */
+  readonly onFrame: (input: {
     readonly session: NodeSession
-    readonly event: unknown
+    readonly frame: NodeFrame
   }) => Effect.Effect<void>
   readonly onConnect: (session: NodeSession) => Effect.Effect<void>
   readonly onDisconnect: (input: {
@@ -105,12 +99,18 @@ export const parseNodeId = (url: URL): string | null | undefined => {
   return NODE_ID_PATTERN.test(raw) ? raw : null
 }
 
-/** Parse the protocol version, defaulting to one. */
+/**
+ * Parse the protocol version, defaulting to the current one.
+ *
+ * The upgrade is the version negotiation point: a node that speaks another
+ * protocol version is refused before a socket exists, because it would send
+ * frames this manager cannot decode.
+ */
 export const parseProtocolVersion = (url: URL): number | undefined => {
   const raw = url.searchParams.get('v')
-  if (raw === null || raw === '') return 1
+  if (raw === null || raw === '') return PROTOCOL_VERSION
   const value = Number(raw)
-  return Number.isInteger(value) && value >= 1 ? value : undefined
+  return Number.isInteger(value) && value === PROTOCOL_VERSION ? value : undefined
 }
 
 export interface GatewayDeps {

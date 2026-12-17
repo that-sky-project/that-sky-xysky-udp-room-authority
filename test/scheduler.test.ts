@@ -120,7 +120,7 @@ const seedRoom = (
     }
   })
 
-/** Feed one accepted telemetry revision so the room has a state and a sequence. */
+/** Feed one accepted mirror snapshot so the room has a state and a sequence. */
 const seedTelemetry = (
   harness: Harness,
   roomId: string,
@@ -131,14 +131,24 @@ const seedTelemetry = (
   extra: { stateAt?: number; velocity?: number } = {},
 ): Effect.Effect<void> =>
   Effect.gen(function* () {
-    yield* harness.telemetry.apply({
-      telemetry: {
-        roomId: roomId as never,
+    yield* harness.telemetry.applySnapshot({
+      snapshot: {
+        _tag: 'snapshot',
+        v: 2,
         seq,
-        kind: 'full',
-        players: players.map(
-          (playerId) =>
-            ({
+        state: {
+          roomId: roomId as never,
+          udpHost: '1.2.3.4' as never,
+          udpPort: 7777,
+          occupancy: {
+            capacity: ROOM_CAPACITY,
+            physicalPlayers: players.length,
+            activePlayers: players.length,
+            reservedSlots: 0,
+            version: seq,
+          },
+          players: players.map(
+            (playerId) => ({
               playerId: playerId as never,
               sessionId: `s-${playerId}`,
               lvSeq: 1,
@@ -147,13 +157,9 @@ const seedTelemetry = (
               ...(extra.stateAt === undefined ? {} : { stateAt: extra.stateAt }),
               ...(extra.velocity === undefined ? {} : { velocity: extra.velocity }),
             }) as never,
-        ),
-        physicalPlayers: players.length,
-        activePlayers: players.length,
-        reservedSlots: 0,
-        capacity: ROOM_CAPACITY,
-        version: seq,
-        timestamp: Date.now(),
+          ),
+          timestamp: Date.now(),
+        },
       },
       nodeId,
       connectedAt: 1,
@@ -248,16 +254,18 @@ describe('merge eligibility', () => {
   it('merges once the room has a stable telemetry state', async () => {
     const harness = await build()
     await quietSource(harness)
-    const now = Date.now()
+    const observedAt = Date.now()
     // The source player's last observation is a few seconds old; the target's
     // players are moving. That is what makes merging the source worthwhile.
     await Effect.runPromise(
-      seedTelemetry(harness, 'r1', 'n1', 1, 1, ['p1'], { stateAt: now - 4_000 }),
+      seedTelemetry(harness, 'r1', 'n1', 1, 1, ['p1'], { stateAt: observedAt - 4_000 }),
     )
     await Effect.runPromise(
       seedTelemetry(harness, 'r2', 'n2', 1, 1, ['p8', 'p9', 'p10'], { velocity: 5 }),
     )
-    const attempts = await harness.run(now)
+    // The cycle runs after seeding: every observation timestamp (including the
+    // settle windows recorded on first sight) is already in the past.
+    const attempts = await harness.run(Date.now())
     expect(attempts).toBe(1)
     expect(harness.executed[0]).toMatchObject({
       sourceRoomId: 'r1',
@@ -324,5 +332,117 @@ describe('cycle accounting', () => {
   it('returns zero when there are no rooms', async () => {
     const harness = await build()
     expect(await harness.run(Date.now())).toBe(0)
+  })
+})
+
+describe('settle windows', () => {
+  const COOLDOWN_OPTIONS = {
+    planner: { ...OPTIONS.planner, levelChangeCooldownMs: 6_000, joinSettleMs: 6_000 },
+  }
+
+  /** One valid mirror snapshot with per-player identities and levels. */
+  const snapshotOf = (
+    harness: Harness,
+    seq: number,
+    players: ReadonlyArray<{ playerId: string; level: number; lvSeq?: number }>,
+  ): Effect.Effect<void> =>
+    harness.telemetry.applySnapshot({
+      snapshot: {
+        _tag: 'snapshot',
+        v: 2,
+        seq,
+        state: {
+          roomId: 'r1' as never,
+          udpHost: '1.2.3.4' as never,
+          udpPort: 7777,
+          occupancy: {
+            capacity: ROOM_CAPACITY,
+            physicalPlayers: players.length,
+            activePlayers: players.length,
+            reservedSlots: 0,
+            version: seq,
+          },
+          players: players.map(
+            (player) =>
+              ({
+                playerId: player.playerId as never,
+                sessionId: `s-${player.playerId}`,
+                lvSeq: player.lvSeq ?? 1,
+                status: 'ACTIVE',
+                levelId: player.level,
+              }) as never,
+          ),
+          timestamp: Date.now(),
+        },
+      },
+      nodeId: 'n1',
+      connectedAt: 1,
+      rooms: harness.rooms,
+      now: Date.now(),
+    })
+
+  /** A mixed room whose two players are observed as a fresh snapshot. */
+  const mixedRoom = async (harness: Harness) => {
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* seedRoom(harness, 'r1', 'n1', [
+          { playerId: 'p1', level: 1 },
+          { playerId: 'p2', level: 2 },
+        ])
+        yield* seedRoom(harness, 'r2', 'n2', [])
+        yield* snapshotOf(harness, 1, [
+          { playerId: 'p1', level: 1 },
+          { playerId: 'p2', level: 2 },
+        ])
+      }),
+    )
+  }
+
+  it('holds a freshly observed player for the join settle window', async () => {
+    const harness = await build(COOLDOWN_OPTIONS)
+    await mixedRoom(harness)
+    const now = Date.now()
+    // The first observation starts both windows: the player is not movable yet.
+    expect(await harness.run(now + 1_000)).toBe(0)
+    expect(harness.executed).toEqual([])
+  })
+
+  it('releases the player once the join settle window has passed', async () => {
+    const harness = await build(COOLDOWN_OPTIONS)
+    await mixedRoom(harness)
+    // Well past both the 6 s cooldown and the 10 s staleness guard.
+    expect(await harness.run(Date.now() + 6_500)).toBe(1)
+    expect(harness.executed).toHaveLength(1)
+  })
+
+  it('restarts the level-change window when a player changes level', async () => {
+    const harness = await build(COOLDOWN_OPTIONS)
+    await mixedRoom(harness)
+    const firstAt = Date.now() + 6_500
+    // A valid later snapshot: p1 moved to level 3, so its lvSeq advances and
+    // its level-change window restarts.
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        yield* snapshotOf(harness, 2, [
+          { playerId: 'p1', level: 3, lvSeq: 2 },
+          { playerId: 'p2', level: 2 },
+        ])
+        // The applier mirrors accepted observations into the room store; do the
+        // same here so the planner sees p1 on its new level.
+        yield* harness.rooms.putPlayer({
+          playerId: 'p1',
+          roomId: 'r1',
+          nodeId: 'n1',
+          sessionId: 's-p1',
+          lvSeq: 2,
+          level: 3,
+        })
+      }),
+    )
+    const afterLevelChange = Date.now()
+    expect(await harness.run(afterLevelChange + 1_000)).toBe(0)
+    expect(harness.executed).toEqual([])
+    // Once that window has passed the room can be planned again.
+    expect(await harness.run(firstAt + 1_000)).toBe(1)
   })
 })

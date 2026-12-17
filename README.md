@@ -108,21 +108,44 @@ The reply is `{ moves: [...] }`, one transaction outcome per batch.
 
 ## WebSocket control channel
 
-Nodes connect to `ws(s)://<host>:<port>/?v=1&node=<id>`. **The upgrade is
+Nodes connect to `ws(s)://<host>:<port>/?v=2&node=<id>`. **The upgrade is
 authenticated too**: a refused request gets a raw HTTP 401 before any WebSocket
-state exists.
+state exists. The version is negotiated at the upgrade; a node speaking another
+protocol version is refused before a socket exists.
 
 `node` must match `[A-Za-z0-9._-]{1,128}`; when absent the manager generates
 `connection-<n>`; a malformed value is refused rather than repaired. Reconnecting
 with the same id keeps the node's rooms during the grace window.
 
-- **Node → manager**: `{ v: 1, event: {...} }` with the event tag inside.
-  `{ v: 1, event: "tag", ...data }` and the older `{ v, event: "tag", data: {...} }`
-  form are accepted as well.
-- **Manager → node**: `{ v: 1, id, cmd: {...} }`. `id` is a positive integer the
-  node echoes in its ack; a live id is never reused.
-- **Ack**: `{ v: 1, id, code, message?, data? }`. An ack is accepted only from
-  the node the command was addressed to.
+The control plane is a **node-pushed room mirror**: the node owns the truth about
+its room and publishes one ordered stream, and the manager replicates it.
+
+- **Node → manager**, all frames carry `v: 2` and a `_tag` discriminator:
+  - `hello` — room identity and advertised UDP endpoint; sent first on every
+    connection and after a room id conflict.
+  - `snapshot` — a complete room state (`seq`, occupancy, roster). A snapshot
+    always replaces the mirror whole, whatever the previous baseline was.
+  - `delta` — the change since `baseSeq`, with `seq = baseSeq + 1`. A delta whose
+    base does not match, or that skips a sequence number, is a lost thread: the
+    manager records a gap and asks for `room.resync` instead of patching it.
+  - `notify` — unsequenced hints (`move.result`, `move.completed`,
+    `reservation.expired`, `node.draining`, `room.destroyed`). Hints never move
+    the mirror baseline.
+  - `ack` — result of one manager command `id`.
+  - `pong` — answer to a manager `ping`, echoing the probe time.
+- **Manager → node**:
+  - `{ _tag: 'command', v: 2, id, op: {...} }`. `id` is a positive integer the
+    node echoes in its ack; a live id is never reused.
+  - `{ _tag: 'ping', v: 2, id, at }` — liveness probe and round-trip measure.
+- **Ack**: `{ _tag: 'ack', v: 2, id, code, message?, data? }`. An ack is accepted
+  only from the node the command was addressed to.
+
+The manager probes every live socket every 4 s (`ping` plus a WebSocket ping),
+drops a node silent for 20 s, and exposes the measured round trip as
+`qwd_node_rtt_ms{node="..."}`. A broken mirror chain triggers exactly one
+`room.resync` per room per second and increments `qwd_mirror_resync_total`. When
+a node socket closes, every pending command addressed to that node fails at once
+rather than waiting out its timeout.
 
 Field-level definitions are in `@that-sky/qwd-protocol`'s `src/control-plane.ts`.
 

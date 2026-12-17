@@ -1,5 +1,5 @@
 import { Context, Effect, Layer } from 'effect'
-import { ResultCode } from '@that-sky/qwd-protocol'
+import { ResultCode, commandFrame, encodeFrame, type ManagerCommandTag } from '@that-sky/qwd-protocol'
 import {
   CommandError,
   PendingCommands,
@@ -62,13 +62,13 @@ export const nodeWritersLayer = () => Layer.effect(NodeWriters, makeNodeWriters(
 export interface NodeCommandsShape {
   readonly send: (input: {
     readonly nodeId: string
-    readonly command: string
+    readonly command: ManagerCommandTag
     readonly payload: Readonly<Record<string, unknown>>
   }) => Effect.Effect<Ack, CommandError>
   /** Send and require a successful code, discarding the payload. */
   readonly sendOk: (input: {
     readonly nodeId: string
-    readonly command: string
+    readonly command: ManagerCommandTag
     readonly payload: Readonly<Record<string, unknown>>
   }) => Effect.Effect<Ack, CommandError>
 }
@@ -101,10 +101,10 @@ export const makeNodeCommands = (deps: NodeCommandsDeps) =>
           nodeId: input.nodeId,
           command: input.command,
           payload: input.payload,
-          send: (envelope) =>
+          send: (frame) =>
             Effect.gen(function* () {
               yield* nodes.noteBackpressure(input.nodeId, writer.bufferedBytes())
-              yield* writer.write(JSON.stringify(envelope))
+              yield* writer.write(encodeFrame(frame))
               yield* nodes.noteBackpressure(input.nodeId, writer.bufferedBytes())
             }),
         })

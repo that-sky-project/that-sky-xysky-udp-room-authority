@@ -19,8 +19,13 @@ export interface RoomSnapshot {
   readonly isDomainHost: boolean
   /** Players a node reports as physically present. */
   readonly physicalPlayers: number
-  /** Telemetry revision this snapshot was built from. */
+  /** Mirror revision this snapshot was built from. */
   readonly version: number
+  /**
+   * Node connection epoch (the socket's `connectedAt`) this snapshot belongs
+   * to. Zero for facts that do not come from a socket.
+   */
+  readonly epoch: number
   /**
    * Monotonic local counter bumped on every accepted write. Used to detect that
    * a snapshot changed while an asynchronous step (DNS, a node round trip) was
@@ -43,6 +48,8 @@ export interface PlayerLocation {
   readonly lvSeq?: number | undefined
   /** Unknown while the player is between levels. */
   readonly level?: number | undefined
+  /** Node-reported: this player currently holds level authority. */
+  readonly isHost?: boolean | undefined
   readonly updatedAt: number
   /** Set when a leave was seen; the location lingers briefly for late frames. */
   readonly leavingAt?: number | undefined

@@ -1,5 +1,12 @@
 import { Context, Deferred, Effect, Layer, Ref, Schema } from 'effect'
-import { ResultCode, MIN_COMMAND_ID } from '@that-sky/qwd-protocol'
+import {
+  MIN_COMMAND_ID,
+  ResultCode,
+  commandFrame,
+  type CommandFrame,
+  type ManagerCommand,
+  type ManagerCommandTag,
+} from '@that-sky/qwd-protocol'
 
 /**
  * Command/ack correlation.
@@ -42,7 +49,6 @@ interface PendingEntry {
   readonly deferred: Deferred.Deferred<Ack, CommandError>
   readonly startedAt: number
 }
-
 export interface PendingOptions {
   /** How long to wait for an ack before failing the command. */
   readonly timeoutMs: number
@@ -54,22 +60,25 @@ export interface PendingCommandsShape {
   /**
    * Send one command and wait for its ack.
    *
-   * `send` receives the envelope with the id already attached and is expected
+   * `send` receives the frame with the id already attached and is expected
    * to write it to the node's transport. It may complete before or after the
    * ack arrives.
    */
   readonly send: (input: {
     readonly nodeId: string
-    readonly command: string
+    readonly command: ManagerCommandTag
     readonly payload: Readonly<Record<string, unknown>>
-    readonly send: (envelope: {
-      readonly v: 1
-      readonly id: number
-      readonly cmd: Readonly<Record<string, unknown>>
-    }) => Effect.Effect<void, CommandError>
+    readonly send: (frame: CommandFrame) => Effect.Effect<void, CommandError>
   }) => Effect.Effect<Ack, CommandError>
   /** Resolve a command from an inbound ack. Returns false when nothing matched. */
   readonly resolve: (ack: Ack, fromNodeId: string) => Effect.Effect<boolean>
+  /**
+   * Fail every outstanding command addressed to one node.
+   *
+   * Called when that node's socket drops: the peer can no longer answer, so a
+   * waiter should fail immediately instead of burning the full timeout.
+   */
+  readonly failNode: (nodeId: string, error: CommandError) => Effect.Effect<number>
   /** Fail every outstanding command, used on shutdown. */
   readonly close: (error: CommandError) => Effect.Effect<void>
   readonly size: () => Effect.Effect<number>
@@ -127,7 +136,10 @@ export const makePendingCommands = (options: PendingOptions) =>
         }
         yield* Ref.update(entries, (value) => new Map(value).set(id, entry))
 
-        const envelope = { v: 1 as const, id, cmd: { _tag: input.command, ...input.payload } }
+        const envelope = commandFrame(id, {
+          _tag: input.command,
+          ...input.payload,
+        } as unknown as ManagerCommand)
 
         // The write runs detached from this waiter: the caller must not depend
         // on the transport reporting completion, and a shutdown that interrupts
@@ -173,6 +185,27 @@ export const makePendingCommands = (options: PendingOptions) =>
         return completed
       })
 
+    const failNode: PendingCommandsShape['failNode'] = (nodeId, error) =>
+      Effect.gen(function* () {
+        const outstanding = yield* Ref.get(entries)
+        const doomed: PendingEntry[] = []
+        for (const entry of outstanding.values()) {
+          if (entry.nodeId === nodeId) doomed.push(entry)
+        }
+        if (doomed.length === 0) return 0
+        yield* Ref.update(entries, (value) => {
+          const next = new Map(value)
+          for (const entry of doomed) next.delete(entry.id)
+          return next
+        })
+        yield* Effect.forEach(
+          doomed,
+          (entry) => Deferred.fail(entry.deferred, error),
+          { discard: true },
+        )
+        return doomed.length
+      })
+
     const close: PendingCommandsShape['close'] = (error) =>
       Effect.gen(function* () {
         yield* Ref.set(closed, error)
@@ -187,7 +220,7 @@ export const makePendingCommands = (options: PendingOptions) =>
 
     const size: PendingCommandsShape['size'] = () => Effect.map(Ref.get(entries), (value) => value.size)
 
-    return { send, resolve, close, size } satisfies PendingCommandsShape
+    return { send, resolve, failNode, close, size } satisfies PendingCommandsShape
   })
 
 export const pendingCommandsLayer = (options: PendingOptions) =>

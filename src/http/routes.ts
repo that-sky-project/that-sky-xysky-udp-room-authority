@@ -197,7 +197,7 @@ export const createHttpApp = (deps: HttpDeps): Hono => {
             roomId: room.roomId,
             udp: { host: endpoint.udpHost, port: endpoint.udpPort },
             players: occupancy?.physical ?? room.physicalPlayers,
-            capacity: 8,
+            capacity: ROOM_CAPACITY,
             level: location.level ?? null,
             updatedAt: location.updatedAt,
           }
@@ -236,7 +236,7 @@ export const createHttpApp = (deps: HttpDeps): Hono => {
         playerId: location.playerId,
         roomId: room.roomId,
         players: room.physicalPlayers,
-        capacity: 8,
+        capacity: ROOM_CAPACITY,
         level: location.level ?? null,
         updatedAt: location.updatedAt,
       }
@@ -319,28 +319,54 @@ export const createHttpApp = (deps: HttpDeps): Hono => {
       const roomDetails = []
       for (const room of owned) {
         const players = await Effect.runPromise(deps.rooms.playersIn(room.roomId))
+        const roster = await Effect.runPromise(deps.telemetry.roster(room.roomId))
+        const settled = await Effect.runPromise(deps.telemetry.timestamps(room.roomId))
         const levels = await Effect.runPromise(deps.rooms.levelsOf(room.roomId))
         roomDetails.push({
           roomId: room.roomId,
+          udpHost: room.advertisedHost,
+          udpPort: room.udpPort,
+          capacity: ROOM_CAPACITY,
           physicalPlayers: room.physicalPlayers,
           version: room.version,
           updatedAt: room.updatedAt,
+          lastChangedAt: room.updatedAt,
           draining: room.draining,
           levels: [...levels.levels],
           unknownLevels: levels.unknown,
-          players: players.map((player) => ({
-            playerId: player.playerId,
-            level: player.level ?? null,
-            sessionId: player.sessionId ?? null,
-            lvSeq: player.lvSeq ?? null,
-          })),
+          players: players.map((player) => {
+            const observation = roster.get(player.playerId)
+            const stamps = settled.get(player.playerId)
+            return {
+              playerId: player.playerId,
+              level: player.level ?? null,
+              sessionId: player.sessionId ?? null,
+              lvSeq: player.lvSeq ?? null,
+              isHost: player.isHost === true,
+              updatedAt: player.updatedAt,
+              telemetry: observation === undefined
+                ? null
+                : {
+                    roomId: room.roomId,
+                    levelId: observation.levelId ?? null,
+                    roomJoinedAt: stamps?.roomJoinedAt ?? null,
+                    levelChangedAt: stamps?.levelChangedAt ?? null,
+                    receivedAt: observation.stateAt ?? player.updatedAt,
+                    position: observation.position ?? null,
+                    velocity: observation.velocity ?? null,
+                    status: observation.status,
+                  },
+            }
+          }),
         })
       }
       detail.push({
         nodeId: node.nodeId,
         connected: node.connected,
         draining: node.draining,
+        load: node.load,
         faulted: node.consecutiveFailures >= deps.config.nodes.circuitFailureThreshold,
+        lastSeenAt: node.lastSeenAt,
         lastSeenAgoMs: Math.max(0, now - node.lastSeenAt),
         backpressureBytes: node.backpressureBytes,
         rooms: roomDetails,

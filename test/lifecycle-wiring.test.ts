@@ -39,4 +39,16 @@ describe('process lifecycle', () => {
     expect(source).toContain('awaitSignal')
     expect(source).not.toMatch(/Effect\.timeout\(\s*(?:10|15)_000\s*\)\s*\)\s*$/m)
   })
+
+  it('reads the clock inside the planning loop, not when the loop is built', () => {
+    // `Effect.repeat(effect, schedule)` reruns the same effect value. Passing
+    // `Date.now()` as an argument outside the effect freezes the planner clock
+    // at startup, and every observation then looks like it arrived in the
+    // future (stale), so no move is ever planned.
+    expect(source).not.toMatch(/scheduler\.runCycle\(\s*Date\.now\(\)\s*\)\s*,/)
+    const start = source.indexOf('schedulerLoop')
+    const body = source.slice(start, source.indexOf('const planning', start))
+    expect(body).toContain('Date.now()')
+    expect(body).toMatch(/Effect\.gen\(function\* \(\) \{\s*yield\* scheduler\.runCycle\(Date\.now\(\)\)/)
+  })
 })

@@ -142,6 +142,8 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
       moves,
       pending,
       debugLog,
+      nodes,
+      metrics,
       auth,
       http: { allocation, rooms, telemetry, nodes, metrics, endpoints, debugLog, moves },
     })
@@ -181,8 +183,15 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
 
     // Planning runs in its own loop so a move waiting for arrival cannot delay
     // housekeeping. Overlapping ticks are coalesced inside the scheduler.
+    //
+    // `now` must be read inside the effect, not when the loop is built: an
+    // argument evaluated up front would freeze the clock at process startup,
+    // and every player observation would look like it arrived in the future
+    // (`stale`), so planning would never produce a move.
     const schedulerLoop = Effect.repeat(
-      scheduler.runCycle(Date.now()),
+      Effect.gen(function* () {
+        yield* scheduler.runCycle(Date.now())
+      }),
       Schedule.spaced('2 seconds'),
     )
     const planning = yield* Effect.forkChild(schedulerLoop)

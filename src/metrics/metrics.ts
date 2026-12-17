@@ -85,6 +85,17 @@ export const METRICS = {
     kind: 'counter',
     labels: ['command', 'outcome'],
   },
+  mirrorResyncs: {
+    name: 'qwd_mirror_resync_total',
+    help: 'Mirror resynchronisations requested from nodes because a sequence chain broke',
+    kind: 'counter',
+  },
+  nodeRttMs: {
+    name: 'qwd_node_rtt_ms',
+    help: 'Ping round-trip latency to the node, by node id',
+    kind: 'gauge',
+    labels: ['node'],
+  },
 } as const satisfies Record<string, MetricDefinition>
 
 export type MetricKey = keyof typeof METRICS
@@ -94,6 +105,8 @@ export interface MetricsShape {
   readonly increment: (key: MetricKey, labelValues?: ReadonlyArray<string>, delta?: number) => Effect.Effect<void>
   /** Set a gauge's absolute value. */
   readonly setGauge: (key: MetricKey, value: number) => Effect.Effect<void>
+  /** Set a labelled gauge sample to an absolute value. */
+  readonly setLabeledGauge: (key: MetricKey, labelValues: ReadonlyArray<string>, value: number) => Effect.Effect<void>
   /** Compute gauges at scrape time; the callback must be fast and side-effect free. */
   readonly registerGauges: (callback: () => ReadonlyArray<{ key: MetricKey; value: number }>) => Effect.Effect<void>
   /** Render the current sample set in Prometheus text format. */
@@ -174,6 +187,24 @@ export const makeMetrics = () =>
         })
       })
 
+    const setLabeledGauge: MetricsShape['setLabeledGauge'] = (key, labelValues, gaugeValue) =>
+      Effect.gen(function* () {
+        const definition: MetricDefinition = METRICS[key]
+        if (definition.kind !== 'gauge') return
+        const names = definition.labels ?? []
+        const values = names.map((_, index) => labelValues[index] ?? '')
+        const tag = values.join('\u0000')
+        yield* Ref.update(families, (value) => {
+          const family = value.get(definition.name)
+          if (family === undefined) return value
+          const next = new Map(value)
+          const samples = new Map(family.samples)
+          samples.set(tag, { values, value: gaugeValue })
+          next.set(definition.name, { definition, samples })
+          return next
+        })
+      })
+
     const registerGauges: MetricsShape['registerGauges'] = (callback) =>
       Ref.update(gaugeSources, (value) => [...value, callback])
 
@@ -199,7 +230,7 @@ export const makeMetrics = () =>
       return `${lines.join('\n')}\n`
     })
 
-    return { increment, setGauge, registerGauges, render } satisfies MetricsShape
+    return { increment, setGauge, setLabeledGauge, registerGauges, render } satisfies MetricsShape
   })
 
 export const metricsLayer = () => Layer.effect(Metrics, makeMetrics())

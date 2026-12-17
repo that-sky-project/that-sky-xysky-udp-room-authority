@@ -33,7 +33,7 @@ interface Harness {
 const handlers: NodeGatewayHandlers = {
   onAck: () => Effect.void,
   onInvalid: () => Effect.void,
-  onEvent: () => Effect.void,
+  onFrame: () => Effect.void,
   onConnect: () => Effect.void,
   onDisconnect: () => Effect.void,
 }
@@ -117,8 +117,9 @@ describe('node id parsing', () => {
   })
 
   it('defaults the protocol version', () => {
-    expect(parseProtocolVersion(url(''))).toBe(1)
+    expect(parseProtocolVersion(url(''))).toBe(2)
     expect(parseProtocolVersion(url('?v=2'))).toBe(2)
+    expect(parseProtocolVersion(url('?v=1'))).toBeUndefined()
     expect(parseProtocolVersion(url('?v=0'))).toBeUndefined()
     expect(parseProtocolVersion(url('?v=abc'))).toBeUndefined()
   })

@@ -102,19 +102,37 @@ npm start          # node dist/main.js
 
 ## WebSocket 控制通道
 
-节点连接 `ws(s)://<host>:<port>/?v=1&node=<id>`，**升级请求同样要求鉴权**：token 在握手阶段
-以原始 HTTP 401 拒绝，未鉴权的对端不会得到任何套接字状态。
+节点连接 `ws(s)://<host>:<port>/?v=2&node=<id>`，**升级请求同样要求鉴权**：token 在握手阶段
+以原始 HTTP 401 拒绝，未鉴权的对端不会得到任何套接字状态。协议版本在升级时协商，版本不符的
+节点在建立套接字之前就被拒绝。
 
 `node` 参数必须是 `[A-Za-z0-9._-]{1,128}`；缺省时由管理器生成 `connection-<n>`；格式非法直接拒绝。
 重连复用同一 `node` id 即可在宽限期内保留原房间。
 
-- **上行（节点 → 管理器）**：`{ v: 1, event: {...} }` —— 事件带 `_tag` 判别。
-  管理器也接受 `{ v: 1, event: "tag", ...data }` 与旧的 `{ v, event: "tag", data: {...} }` 形式。
-- **下行（管理器 → 节点）**：`{ v: 1, id, cmd: {...} }` —— `id` 为正整数，节点必须在 ack 中回显。
-- **ACK（节点 → 管理器）**：`{ v: 1, id, code, message?, data? }`。管理器校验 ack 来自命令的目标节点，
-  并要求命令 id 唯一，绝不复用未完成命令的 id。
+控制面是**节点推送的房间镜像**：房间节点对自身状态权威，按连接发布一条有序镜像流，管理器逐帧复刻。
 
-事件与命令的完整字段见 `@that-sky/qwd-protocol` 的 `src/control-plane.ts`。
+- **上行（节点 → 管理器）**，所有帧带 `v: 2` 与 `_tag` 判别：
+  - `hello` —— 房间身份与公告的 UDP 端点；每次连接首先发送，房间 id 冲突后重发。
+  - `snapshot` —— 完整房间状态（`seq`、占用、名单）。快照永远整体替换镜像，与旧基线无关。
+  - `delta` —— 自 `baseSeq` 起的增量，必须满足 `seq = baseSeq + 1`。基线不符或跳号即判定
+    失步：管理器记录缺口并请求 `room.resync`，绝不自己打补丁。
+  - `notify` —— 不带序号的提示（`move.result`、`move.completed`、`reservation.expired`、
+    `node.draining`、`room.destroyed`）。提示永不改变镜像基线。
+  - `ack` —— 回显一个命令 `id` 的结果。
+  - `pong` —— 回答管理器的 `ping`，回显探测时间。
+- **下行（管理器 → 节点）**：
+  - `{ _tag: 'command', v: 2, id, op: {...} }` —— `id` 为正整数，节点必须在 ack 中回显；
+    未完成的 id 绝不复用。
+  - `{ _tag: 'ping', v: 2, id, at }` —— 存活探针与往返延迟测量。
+- **ACK（节点 → 管理器）**：`{ _tag: 'ack', v: 2, id, code, message?, data? }`。管理器校验 ack
+  来自命令的目标节点。
+
+管理器每 4 秒探测所有存活套接字（`ping` 帧加 WebSocket ping），静默超过 20 秒的节点被断开，
+实测往返时间暴露为 `qwd_node_rtt_ms{node="..."}`。镜像链断裂时每个房间每秒最多触发一次
+`room.resync`，并累加 `qwd_mirror_resync_total`。节点套接字关闭时，发往该节点的所有未完成命令
+立即失败，不再空等到超时。
+
+帧与命令的完整字段见 `@that-sky/qwd-protocol` 的 `src/control-plane.ts`。
 
 ## 代码结构
 

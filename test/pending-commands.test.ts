@@ -30,20 +30,20 @@ const waitForId = (sink: Array<{ id: number }>): Effect.Effect<number> =>
     return yield* Effect.die(new Error('send never ran'))
   })
 
-/** A send that records the envelope and never fails. */
-const capturing = (sink: Array<{ id: number; cmd: unknown }>) =>
-  (envelope: { v: 1; id: number; cmd: Readonly<Record<string, unknown>> }) =>
+/** A send that records the frame and never fails. */
+const capturing = (sink: Array<{ id: number; op: unknown }>) =>
+  (frame: { _tag: 'command'; v: 2; id: number; op: Readonly<Record<string, unknown>> }) =>
     Effect.sync(() => {
-      sink.push({ id: envelope.id, cmd: envelope.cmd })
+      sink.push({ id: frame.id, op: frame.op })
     })
 
 describe('command correlation', () => {
   it('completes a command when its ack arrives', async () => {
-    const sent: Array<{ id: number; cmd: unknown }> = []
+    const sent: Array<{ id: number; op: unknown }> = []
     const result = await withPending({}, (pending) =>
       Effect.gen(function* () {
         const fiber = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: { roomId: 'r1' }, send: capturing(sent) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: { roomId: 'r1' }, send: capturing(sent) })
           .pipe(Effect.forkChild)
         const id = yield* waitForId(sent)
         yield* pending.resolve({ id, code: 0 }, 'n1')
@@ -54,11 +54,11 @@ describe('command correlation', () => {
   })
 
   it('refuses an ack from a node the command was not sent to', async () => {
-    const sent: Array<{ id: number; cmd: unknown }> = []
+    const sent: Array<{ id: number; op: unknown }> = []
     const result = await withPending({ timeoutMs: 100 }, (pending) =>
       Effect.gen(function* () {
         const fiber = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing(sent) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing(sent) })
           .pipe(Effect.result, Effect.forkChild)
         const id = yield* waitForId(sent)
         const rejected = yield* pending.resolve({ id, code: 0 }, 'n2')
@@ -102,11 +102,11 @@ describe('command correlation', () => {
   })
 
   it('only completes a command once', async () => {
-    const sent: Array<{ id: number; cmd: unknown }> = []
+    const sent: Array<{ id: number; op: unknown }> = []
     const result = await withPending({ timeoutMs: 200 }, (pending) =>
       Effect.gen(function* () {
         const fiber = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing(sent) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing(sent) })
           .pipe(Effect.forkChild)
         const id = yield* waitForId(sent)
         const first = yield* pending.resolve({ id, code: 0 }, 'n1')
@@ -119,16 +119,16 @@ describe('command correlation', () => {
   })
 
   it('never reuses a live command id', async () => {
-    const first: Array<{ id: number; cmd: unknown }> = []
-    const second: Array<{ id: number; cmd: unknown }> = []
+    const first: Array<{ id: number; op: unknown }> = []
+    const second: Array<{ id: number; op: unknown }> = []
     const ids = await withPending({ timeoutMs: 200 }, (pending) =>
       Effect.gen(function* () {
         const a = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing(first) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing(first) })
           .pipe(Effect.forkChild)
         yield* Effect.yieldNow
         const b = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing(second) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing(second) })
           .pipe(Effect.forkChild)
         const idA = yield* waitForId(first)
         const secondCopy: Array<{ id: number }> = second
@@ -148,13 +148,13 @@ describe('command correlation', () => {
   it('refuses a new command once capacity is exhausted', async () => {
     const result = await withPending({ timeoutMs: 200, maxPending: 1 }, (pending) =>
       Effect.gen(function* () {
-        const sent: Array<{ id: number; cmd: unknown }> = []
+        const sent: Array<{ id: number; op: unknown }> = []
         const fiber = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing(sent) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing(sent) })
           .pipe(Effect.forkChild)
         const id = yield* waitForId(sent)
         const overflow = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing([]) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing([]) })
           .pipe(Effect.result)
         yield* pending.resolve({ id, code: 0 }, 'n1')
         yield* Fiber.join(fiber)
@@ -166,11 +166,11 @@ describe('command correlation', () => {
   })
 
   it('fails every waiter on shutdown', async () => {
-    const sent: Array<{ id: number; cmd: unknown }> = []
+    const sent: Array<{ id: number; op: unknown }> = []
     const result = await withPending({ timeoutMs: 5_000 }, (pending) =>
       Effect.gen(function* () {
         const fiber = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing(sent) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing(sent) })
           .pipe(Effect.result, Effect.forkChild)
         yield* waitForId(sent)
         yield* pending.close(
@@ -190,7 +190,7 @@ describe('command correlation', () => {
           new CommandError({ message: 'shutting down', code: ResultCode.NODE_UNAVAILABLE }),
         )
         return yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing([]) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing([]) })
           .pipe(Effect.exit)
       }),
     )
@@ -198,11 +198,11 @@ describe('command correlation', () => {
   })
 
   it('reports the number of outstanding commands', async () => {
-    const sent: Array<{ id: number; cmd: unknown }> = []
+    const sent: Array<{ id: number; op: unknown }> = []
     const count = await withPending({ timeoutMs: 200 }, (pending) =>
       Effect.gen(function* () {
         const fiber = yield* pending
-          .send({ nodeId: 'n1', command: 'room.sync', payload: {}, send: capturing(sent) })
+          .send({ nodeId: 'n1', command: 'room.resync', payload: {}, send: capturing(sent) })
           .pipe(Effect.forkChild)
         const id = yield* waitForId(sent)
         const during = yield* pending.size()
@@ -218,7 +218,7 @@ describe('command correlation', () => {
 
 describe('ack payloads', () => {
   it('passes the ack data through unchanged', async () => {
-    const sent: Array<{ id: number; cmd: unknown }> = []
+    const sent: Array<{ id: number; op: unknown }> = []
     const ack: Ack = { id: 0, code: 0, data: { expiresAt: 12345, slots: 3 } }
     const result = await withPending({}, (pending) =>
       Effect.gen(function* () {

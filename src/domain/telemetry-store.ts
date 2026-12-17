@@ -1,29 +1,35 @@
 import { Context, Effect, Layer, Ref } from 'effect'
 import {
   ROOM_CAPACITY,
+  type DeltaFrame,
+  type OccupancyFacts,
   type PlayerObservation,
-  type RoomTelemetry,
+  type SnapshotFrame,
 } from '@that-sky/qwd-protocol'
 import { compareObservation } from './generation.js'
 import type { RoomStoreShape } from './room-store.js'
 
 /**
- * Telemetry acceptance.
+ * The node-pushed room mirror.
  *
- * A node streams the whole roster many times per second, sometimes as full
- * frames and sometimes as deltas. Every frame is a *claim*, and the manager has
- * to decide whether that claim may become truth. The rules are strict because
- * each of them corresponds to a failure that has actually happened:
+ * Control plane v2 has the room node publish one ordered stream per
+ * connection: a `hello`, a `snapshot`, then contiguous `delta` frames. This
+ * store is the manager's replica of that stream. Every frame is a *claim*; the
+ * store decides whether the claim may become truth, and the rules are strict
+ * because each one corresponds to a failure that has actually happened:
  *
- *   - a delta is only valid against the exact revision it names
- *   - a sequence that does not advance is a late frame, not new truth
+ *   - a snapshot always replaces the mirror whole and establishes a new `seq`;
+ *   - a delta is accepted only on top of the exact baseline it names
+ *     (`baseSeq === lastSeq`) and must advance by exactly one;
+ *   - a sequence that does not advance is a late frame, not new truth;
  *   - a frame that contradicts a player's known connection is rejected whole,
- *     never partially applied
- *   - a rejected frame still proves the node is alive, but changes no state
+ *     never partially applied;
+ *   - a rejected frame still proves the node is alive, but changes no state.
  *
- * Nothing is written until every check has passed, so a rejected frame can
- * never leave the room half-updated. That single-pass ordering is the whole
- * point of this service.
+ * A gap is not repaired by guessing. The outcome carries `resync: true` and the
+ * caller asks the node for a fresh snapshot (`room.resync`). Until the snapshot
+ * arrives the room stays in `gaps`, so planning refuses to act on an
+ * approximation.
  */
 
 export type RejectionReason =
@@ -31,8 +37,7 @@ export type RejectionReason =
   | 'wrong_owner'
   | 'stale_epoch'
   | 'stale_sequence'
-  | 'delta_without_base'
-  | 'delta_base_mismatch'
+  | 'sequence_gap'
   | 'duplicate_player'
   | 'session_mismatch'
   | 'old_generation'
@@ -48,303 +53,474 @@ export interface Rejection {
   readonly detail?: Readonly<Record<string, unknown>> | undefined
 }
 
-export interface Acceptance {
-  readonly accepted: boolean
-  readonly rejection?: Rejection | undefined
-  /** Resolved roster after applying the frame; only present when accepted. */
-  readonly roster?: ReadonlyMap<string, PlayerObservation> | undefined
-  /** True when the accepted frame was a full resync rather than a delta. */
-  readonly full?: boolean | undefined
+/** When a player joined its room and when its level last changed. */
+export interface PlayerTimestamps {
+  readonly roomJoinedAt: number
+  readonly levelChangedAt: number | undefined
 }
 
-/** One room's accepted telemetry state. */
-export interface RoomTelemetryState {
+/** History used to derive the settle windows the planner checks. */
+interface PlayerHistory {
+  readonly roomId: string
+  readonly sessionId: string | undefined
+  readonly levelId: number | undefined
+  readonly roomJoinedAt: number
+  readonly levelChangedAt: number | undefined
+}
+
+/** One room's accepted mirror state. */
+export interface RoomMirrorState {
   readonly roomId: string
   readonly nodeId: string
-  /** Connection epoch the roster belongs to; a reconnect invalidates it. */
+  /** Connection epoch the mirror belongs to; a reconnect invalidates it. */
   readonly connectedAt: number
   readonly seq: number
   readonly roster: ReadonlyMap<string, PlayerObservation>
+  readonly occupancy: OccupancyFacts
 }
 
 /**
- * A gap means the manager has lost the thread of a room's telemetry.
+ * A gap means the manager has lost the thread of a room's mirror.
  *
  * It is recorded so planning can refuse to act on an approximation, and it is
- * cleared only by an accepted full frame, never by a delta that happens to
- * parse.
+ * cleared only by an accepted snapshot, never by a delta that happens to parse.
  */
-export interface TelemetryGap {
+export interface MirrorGap {
   readonly since: number
   readonly dropped: number
   readonly last: Rejection
 }
 
-export interface TelemetryStoreShape {
-  readonly state: (roomId: string) => Effect.Effect<RoomTelemetryState | undefined>
-  readonly gap: (roomId: string) => Effect.Effect<TelemetryGap | undefined>
+export type MirrorApplyOutcome =
+  | { readonly accepted: true; readonly state: RoomMirrorState; readonly snapshot: boolean }
+  | { readonly accepted: false; readonly rejection: Rejection; readonly resync: boolean }
+
+export interface MirrorStoreShape {
+  /** Accepted mirror state including its roster; `undefined` when no mirror exists. */
+  readonly state: (roomId: string) => Effect.Effect<RoomMirrorState | undefined>
+  readonly gap: (roomId: string) => Effect.Effect<MirrorGap | undefined>
   readonly gapRooms: () => Effect.Effect<ReadonlyArray<string>>
-  /** Roster the manager currently trusts; empty when the room has no telemetry. */
+  /** Roster the manager currently trusts; empty when the room has no mirror. */
   readonly roster: (roomId: string) => Effect.Effect<ReadonlyMap<string, PlayerObservation>>
-  readonly apply: (input: {
-    readonly telemetry: RoomTelemetry
+  /**
+   * Settle timestamps for every player in a room's roster.
+   *
+   * `roomJoinedAt` moves when a player appears in a room or reconnects with a
+   * new session; `levelChangedAt` moves when its level id changes. The planner
+   * compares these against the configured cooldown windows.
+   */
+  readonly timestamps: (roomId: string) => Effect.Effect<ReadonlyMap<string, PlayerTimestamps>>
+  readonly applySnapshot: (input: {
+    readonly snapshot: SnapshotFrame
     readonly nodeId: string
-    /** Connection epoch the frame arrived on, or `undefined` if unknown. */
-    readonly connectedAt: number | undefined
+    readonly connectedAt: number
     readonly rooms: RoomStoreShape
     readonly now: number
-  }) => Effect.Effect<Acceptance>
+  }) => Effect.Effect<MirrorApplyOutcome>
+  readonly applyDelta: (input: {
+    readonly delta: DeltaFrame
+    readonly nodeId: string
+    readonly connectedAt: number
+    readonly rooms: RoomStoreShape
+    readonly now: number
+  }) => Effect.Effect<MirrorApplyOutcome>
   readonly forget: (roomId: string) => Effect.Effect<void>
-  /** Clear a gap after a full frame was accepted. */
+  /** Clear a gap after a snapshot was accepted. */
   readonly clearGap: (roomId: string) => Effect.Effect<boolean>
 }
 
-export class TelemetryStore extends Context.Service<TelemetryStore, TelemetryStoreShape>()(
+export type TelemetryStoreShape = MirrorStoreShape
+
+export class TelemetryStore extends Context.Service<TelemetryStore, MirrorStoreShape>()(
   'qwd/TelemetryStore',
 ) {}
 
 interface StoreState {
-  readonly rooms: ReadonlyMap<string, RoomTelemetryState>
-  readonly gaps: ReadonlyMap<string, TelemetryGap>
+  rooms: ReadonlyMap<string, RoomMirrorState>
+  gaps: ReadonlyMap<string, MirrorGap>
+  /** playerId -> join/level-change history used by planner settle windows. */
+  history: ReadonlyMap<string, PlayerHistory>
 }
 
-const EMPTY: StoreState = { rooms: new Map(), gaps: new Map() }
+const EMPTY: StoreState = { rooms: new Map(), gaps: new Map(), history: new Map() }
 
-const reject = (rejection: Rejection): Acceptance => ({ accepted: false, rejection })
+/** In-place helpers for the single-owner Ref maps (see room-store for the rationale). */
+const mutableRooms = (state: StoreState): Map<string, RoomMirrorState> =>
+  state.rooms as Map<string, RoomMirrorState>
+const mutableGaps = (state: StoreState): Map<string, MirrorGap> =>
+  state.gaps as Map<string, MirrorGap>
+const mutableHistory = (state: StoreState): Map<string, PlayerHistory> =>
+  state.history as Map<string, PlayerHistory>
+
+const rejected = (rejection: Rejection, resync: boolean): MirrorApplyOutcome => ({
+  accepted: false,
+  rejection,
+  resync,
+})
+
+/** Reject anything the protocol does not permit for room occupancy. */
+const checkOccupancy = (
+  occupancy: OccupancyFacts,
+  rosterSize: number,
+  seq: number,
+): Rejection | undefined => {
+  if (occupancy.physicalPlayers < rosterSize) {
+    return {
+      reason: 'invalid_capacity',
+      seq,
+      detail: { physicalPlayers: occupancy.physicalPlayers, roster: rosterSize },
+    }
+  }
+  if (occupancy.activePlayers > occupancy.physicalPlayers) {
+    return {
+      reason: 'invalid_capacity',
+      seq,
+      detail: { activePlayers: occupancy.activePlayers, physicalPlayers: occupancy.physicalPlayers },
+    }
+  }
+  if (occupancy.physicalPlayers + occupancy.reservedSlots > ROOM_CAPACITY) {
+    return {
+      reason: 'invalid_capacity',
+      seq,
+      detail: {
+        physicalPlayers: occupancy.physicalPlayers,
+        reservedSlots: occupancy.reservedSlots,
+      },
+    }
+  }
+  return undefined
+}
+
+type Identity = {
+  readonly sessionId?: string | undefined
+  readonly lvSeq?: number | undefined
+  readonly level?: number | undefined
+}
 
 /**
- * Validate and, if valid, resolve the roster a frame describes.
+ * Remember the identity to compare against, but only for a matching session.
  *
- * Kept separate from the write so the whole decision is a pure function of the
- * previous state and the frame. That is what makes the rules testable without
- * a socket, a clock or a store.
+ * A different session is a reconnect and is always legitimate; only the same
+ * session can prove a generation went backwards.
  */
-export const resolveRoster = (input: {
-  readonly frame: RoomTelemetry
-  readonly previous: RoomTelemetryState | undefined
-  readonly epoch: number | undefined
-  readonly connectedAt: number | undefined
-  readonly roomPhysical: number
-  /**
-   * Per-player identities remembered outside this room's roster: the room
-   * store's player index and the node's own reported positions. A full frame
-   * replaces the roster, but it must still not resurrect a player from an older
-   * connection that the index already knows better.
-   */
-  readonly knownElsewhere?: ReadonlyMap<string, { sessionId?: string | undefined; lvSeq?: number | undefined; levelId?: number | undefined }> | undefined
-}): { readonly next: Map<string, PlayerObservation>; readonly rejection?: Rejection } | Rejection => {
-  const { frame, previous, epoch, connectedAt } = input
-  const delta = frame.kind === 'delta'
-
-  if (delta) {
-    if (previous === undefined) return { reason: 'delta_without_base', seq: frame.seq }
-    if (previous.connectedAt !== epoch) {
-      return { reason: 'stale_epoch', seq: frame.seq }
-    }
-    const expectedSeq = previous.seq
-    if (frame.baseSeq !== expectedSeq) {
-      return {
-        reason: 'delta_base_mismatch',
-        seq: frame.seq,
-        detail: { baseSeq: frame.baseSeq, expected: expectedSeq },
-      }
-    }
-  }
-
-  const baseRoster = previous !== undefined ? previous.roster : new Map<string, PlayerObservation>()
-  const next = new Map<string, PlayerObservation>(delta ? baseRoster : [])
-
-  for (const playerId of frame.removedPlayers ?? []) next.delete(playerId)
-
-  const seen = new Set<string>()
-  for (const observation of frame.players) {
-    if (seen.has(observation.playerId)) {
-      return { reason: 'duplicate_player', seq: frame.seq, playerId: observation.playerId }
-    }
-    seen.add(observation.playerId)
-
-    // Prefer this room's own roster; fall back to what the index remembers so a
-    // late frame from a previous connection cannot reclaim a player.
-    const known = next.get(observation.playerId) ?? input.knownElsewhere?.get(observation.playerId)
-    const verdict = compareObservation(known, observation)
-    if (!verdict.accepted) {
-      return {
-        reason: verdict.reason ?? 'session_mismatch',
-        seq: frame.seq,
-        playerId: observation.playerId,
-        detail: { known: known ?? null },
-      }
-    }
-    next.set(observation.playerId, observation)
-  }
-
-  if (next.size > ROOM_CAPACITY) {
-    return { reason: 'capacity_exceeded', seq: frame.seq, detail: { size: next.size } }
-  }
-
-  const physical = frame.physicalPlayers
-  if (
-    !Number.isInteger(physical) ||
-    physical < next.size ||
-    physical > ROOM_CAPACITY ||
-    physical > input.roomPhysical + ROOM_CAPACITY
-  ) {
-    return {
-      reason: 'invalid_capacity',
-      seq: frame.seq,
-      detail: { physicalPlayers: physical, roster: next.size },
-    }
-  }
-  if (frame.activePlayers > physical) {
-    return {
-      reason: 'invalid_capacity',
-      seq: frame.seq,
-      detail: { activePlayers: frame.activePlayers, physicalPlayers: physical },
-    }
-  }
-  if (physical + frame.reservedSlots > ROOM_CAPACITY) {
-    return {
-      reason: 'invalid_capacity',
-      seq: frame.seq,
-      detail: { physicalPlayers: physical, reservedSlots: frame.reservedSlots },
-    }
-  }
-  void connectedAt
-  return { next }
-}
+const matchingIdentities = (
+  candidates: ReadonlyArray<Identity>,
+  observation: PlayerObservation,
+): Identity | undefined =>
+  candidates.find(
+    (candidate) => candidate.sessionId !== undefined && candidate.sessionId === observation.sessionId,
+  )
 
 export const makeTelemetryStore = () =>
   Effect.gen(function* () {
-    const ref = yield* Ref.make<StoreState>(EMPTY)
+    const ref = yield* Ref.make<StoreState>({ rooms: new Map(), gaps: new Map(), history: new Map() })
 
-    const state: TelemetryStoreShape['state'] = (roomId) =>
+    const state: MirrorStoreShape['state'] = (roomId) =>
       Effect.map(Ref.get(ref), (value) => value.rooms.get(roomId))
 
-    const gap: TelemetryStoreShape['gap'] = (roomId) =>
+    const gap: MirrorStoreShape['gap'] = (roomId) =>
       Effect.map(Ref.get(ref), (value) => value.gaps.get(roomId))
 
-    const gapRooms: TelemetryStoreShape['gapRooms'] = () =>
+    const gapRooms: MirrorStoreShape['gapRooms'] = () =>
       Effect.map(Ref.get(ref), (value) => [...value.gaps.keys()])
 
-    const roster: TelemetryStoreShape['roster'] = (roomId) =>
+    const roster: MirrorStoreShape['roster'] = (roomId) =>
       Effect.map(Ref.get(ref), (value) => value.rooms.get(roomId)?.roster ?? new Map())
 
-    const apply: TelemetryStoreShape['apply'] = (input) =>
-      Effect.gen(function* () {
-        const frame = input.telemetry
-        const room = yield* input.rooms.room(frame.roomId)
-        if (room === undefined) return reject({ reason: 'unknown_room', seq: frame.seq })
-        if (room.nodeId !== input.nodeId) return reject({ reason: 'wrong_owner', seq: frame.seq })
-
-        const current = yield* Ref.get(ref)
-        const previous = current.rooms.get(frame.roomId)
-        const epoch = input.connectedAt
-        // A frame from a different connection epoch cannot continue a roster.
-        if (previous !== undefined && previous.connectedAt !== epoch) {
-          // Fall through to a full-frame path only if this is a full frame.
-          if (frame.kind === 'delta') {
-            return reject({ reason: 'stale_epoch', seq: frame.seq })
-          }
-        }
-        if (previous !== undefined && previous.connectedAt === epoch && frame.seq <= previous.seq) {
-          return reject({ reason: 'stale_sequence', seq: frame.seq, detail: { known: previous.seq } })
-        }
-
-        // Identities already held for these players, used to reject a generation
-        // that went backwards. Only a *matching* session contributes: a different
-        // session is a reconnect, which is legitimate and must be accepted.
-        const knownElsewhere = new Map<string, {
-          sessionId?: string | undefined
-          lvSeq?: number | undefined
-          levelId?: number | undefined
-        }>()
-        for (const observation of frame.players) {
-          const candidates: Array<{
-            sessionId?: string | undefined
-            lvSeq?: number | undefined
-            level?: number | undefined
-          }> = []
-          const previousRosterEntry = previous?.roster.get(observation.playerId)
-          if (previousRosterEntry !== undefined) candidates.push(previousRosterEntry)
-          const location = yield* input.rooms.location(observation.playerId)
-          if (location !== undefined) candidates.push(location)
-
-          const sameSession = candidates.find(
-            (candidate) =>
-              candidate.sessionId !== undefined && candidate.sessionId === observation.sessionId,
-          )
-          if (sameSession === undefined) continue
-          knownElsewhere.set(observation.playerId, {
-            ...(sameSession.sessionId !== undefined ? { sessionId: sameSession.sessionId } : {}),
-            ...(sameSession.lvSeq !== undefined ? { lvSeq: sameSession.lvSeq } : {}),
-            ...(sameSession.level !== undefined ? { levelId: sameSession.level } : {}),
+    const timestamps: MirrorStoreShape['timestamps'] = (roomId) =>
+      Effect.map(Ref.get(ref), (value) => {
+        const result = new Map<string, PlayerTimestamps>()
+        const roster = value.rooms.get(roomId)?.roster
+        if (roster === undefined) return result
+        for (const playerId of roster.keys()) {
+          const history = value.history.get(playerId)
+          if (history === undefined) continue
+          result.set(playerId, {
+            roomJoinedAt: history.roomJoinedAt,
+            levelChangedAt: history.levelChangedAt,
           })
         }
+        return result
+      })
 
-        const resolved = resolveRoster({
-          frame,
-          // A full frame never depends on the previous roster.
-          previous: frame.kind === 'delta' ? previous : undefined,
-          epoch,
-          connectedAt: input.connectedAt,
-          roomPhysical: room.physicalPlayers,
-          knownElsewhere,
+    /**
+     * Record when each observed player joined a room or changed level.
+     *
+     * A missing history entry means "just arrived": the first observation of a
+     * player starts both windows at `now`. A changed room or session restarts
+     * the join window (a reconnect is a new presence); a changed level id
+     * restarts the level-change window. Observations refresh the mirror's own
+     * timestamps but do not extend these windows.
+     */
+    const recordHistory = (
+      state_: StoreState,
+      roomId: string,
+      roster: ReadonlyMap<string, PlayerObservation>,
+      now: number,
+    ): void => {
+      const history = mutableHistory(state_)
+      for (const [playerId, observation] of roster) {
+        const previous = history.get(playerId)
+        const level = observation.levelId !== undefined && observation.levelId > 0
+          ? observation.levelId
+          : undefined
+        if (previous === undefined) {
+          history.set(playerId, {
+            roomId,
+            sessionId: observation.sessionId,
+            levelId: level,
+            roomJoinedAt: now,
+            levelChangedAt: undefined,
+          })
+          continue
+        }
+        const roomChanged = previous.roomId !== roomId
+        const sessionChanged =
+          observation.sessionId !== undefined &&
+          previous.sessionId !== undefined &&
+          previous.sessionId !== observation.sessionId
+        const levelChanged =
+          level !== undefined && previous.levelId !== undefined && previous.levelId !== level
+        if (!roomChanged && !sessionChanged && !levelChanged) {
+          // Still refresh an identity that was previously unknown.
+          if (previous.sessionId === undefined && observation.sessionId !== undefined) {
+            history.set(playerId, { ...previous, sessionId: observation.sessionId })
+          }
+          if (previous.levelId === undefined && level !== undefined) {
+            history.set(playerId, { ...previous, levelId: level })
+          }
+          continue
+        }
+        history.set(playerId, {
+          roomId,
+          sessionId: observation.sessionId ?? previous.sessionId,
+          levelId: level ?? previous.levelId,
+          roomJoinedAt: roomChanged || sessionChanged ? now : previous.roomJoinedAt,
+          levelChangedAt: levelChanged ? now : previous.levelChangedAt,
+        })
+      }
+      // A player no longer in any room's roster keeps history until the room is
+      // forgotten; that keeps late frames from resetting its settle window.
+      for (const [playerId, entry] of history) {
+        if (entry.roomId !== roomId) continue
+        if (!roster.has(playerId)) history.delete(playerId)
+      }
+    }
+
+    const recordGap = (roomId: string, now: number, rejection: Rejection): Effect.Effect<void> =>
+      Ref.update(ref, (value) => {
+        const existing = value.gaps.get(roomId)
+        mutableGaps(value).set(roomId, {
+          since: existing?.since ?? now,
+          dropped: (existing?.dropped ?? 0) + 1,
+          last: rejection,
+        })
+        return value
+      })
+
+    /**
+     * Resolve the players in a revision against the base roster.
+     *
+     * `previousRoster` is what the mirror already accepts (the delta base or
+     * the replaced roster); `rooms` contributes identities for players the
+     * room store knows even when the mirror has no record yet.
+     */
+    const resolvePlayers = (input: {
+      readonly incoming: ReadonlyArray<PlayerObservation>
+      readonly base: ReadonlyMap<string, PlayerObservation>
+      /** Roster to compare generations against even when it is being replaced. */
+      readonly previousRoster?: ReadonlyMap<string, PlayerObservation> | undefined
+      readonly rooms: RoomStoreShape
+      readonly seq: number
+      readonly remove: ReadonlyArray<string>
+    }): Effect.Effect<{ readonly next: Map<string, PlayerObservation> } | Rejection> =>
+      Effect.gen(function* () {
+        const next = new Map<string, PlayerObservation>(input.base)
+        const seen = new Set<string>()
+        for (const observation of input.incoming) {
+          if (seen.has(observation.playerId)) {
+            return { reason: 'duplicate_player', seq: input.seq, playerId: observation.playerId } as const
+          }
+          seen.add(observation.playerId)
+
+          const candidates: Identity[] = []
+          const mirrored = next.get(observation.playerId) ?? input.previousRoster?.get(observation.playerId)
+          if (mirrored !== undefined) candidates.push(mirrored)
+          const location = yield* input.rooms.location(observation.playerId)
+          if (location !== undefined) {
+            candidates.push({
+              ...(location.sessionId === undefined ? {} : { sessionId: location.sessionId }),
+              ...(location.lvSeq === undefined ? {} : { lvSeq: location.lvSeq }),
+              ...(location.level === undefined ? {} : { level: location.level }),
+            })
+          }
+          const known = next.get(observation.playerId) ?? matchingIdentities(candidates, observation)
+          const verdict = compareObservation(known, observation)
+          if (!verdict.accepted) {
+            return {
+              reason: verdict.reason ?? 'session_mismatch',
+              seq: input.seq,
+              playerId: observation.playerId,
+              detail: { known: known ?? null },
+            } as const
+          }
+          next.set(observation.playerId, observation)
+        }
+        for (const playerId of input.remove) next.delete(playerId)
+        if (next.size > ROOM_CAPACITY) {
+          return { reason: 'capacity_exceeded', seq: input.seq, detail: { size: next.size } } as const
+        }
+        return { next }
+      })
+
+    const applySnapshot: MirrorStoreShape['applySnapshot'] = (input) =>
+      Effect.gen(function* () {
+        const { snapshot, nodeId, connectedAt, rooms, now } = input
+        const roomState = snapshot.state
+        const room = yield* rooms.room(roomState.roomId)
+        if (room === undefined) {
+          return rejected({ reason: 'unknown_room', seq: snapshot.seq }, true)
+        }
+        if (room.nodeId !== nodeId) {
+          return rejected({ reason: 'wrong_owner', seq: snapshot.seq }, false)
+        }
+        const current = yield* Ref.get(ref)
+        const previous = current.rooms.get(roomState.roomId)
+        if (
+          previous !== undefined &&
+          previous.connectedAt === connectedAt &&
+          snapshot.seq <= previous.seq
+        ) {
+          return rejected({ reason: 'stale_sequence', seq: snapshot.seq }, false)
+        }
+        // A snapshot replaces the roster, so the only reference is what the
+        // manager already knows independently of this mirror (the room store).
+        const resolved = yield* resolvePlayers({
+          incoming: roomState.players,
+          base: new Map(),
+          previousRoster: previous?.roster,
+          rooms,
+          seq: snapshot.seq,
+          remove: [],
         })
         if (!('next' in resolved)) {
-          // Record the gap but change nothing else: the node is alive, its data
-          // is not usable.
-          yield* Ref.update(ref, (value) => {
-            const existing = value.gaps.get(frame.roomId)
-            const gaps = new Map(value.gaps)
-            gaps.set(frame.roomId, {
-              since: existing?.since ?? input.now,
-              dropped: (existing?.dropped ?? 0) + 1,
-              last: resolved,
-            })
-            return { ...value, gaps }
-          })
-          return reject(resolved)
+          yield* recordGap(roomState.roomId, now, resolved)
+          return rejected(resolved, true)
         }
-
-        const nextState: RoomTelemetryState = {
-          roomId: frame.roomId,
-          nodeId: input.nodeId,
-          connectedAt: epoch ?? previous?.connectedAt ?? 0,
-          seq: frame.seq,
+        const occupancy = checkOccupancy(roomState.occupancy, resolved.next.size, snapshot.seq)
+        if (occupancy !== undefined) {
+          yield* recordGap(roomState.roomId, now, occupancy)
+          return rejected(occupancy, true)
+        }
+        const nextState: RoomMirrorState = {
+          roomId: roomState.roomId,
+          nodeId,
+          connectedAt,
+          seq: snapshot.seq,
           roster: resolved.next,
+          occupancy: roomState.occupancy,
         }
         yield* Ref.update(ref, (value) => {
-          const rooms = new Map(value.rooms)
-          rooms.set(frame.roomId, nextState)
-          const gaps = new Map(value.gaps)
-          gaps.delete(frame.roomId)
-          return { rooms, gaps }
+          // One room entry is replaced and its gap cleared. The map is only
+          // read between synchronous effect steps, so the per-frame write stays
+          // O(1) instead of cloning every room the manager knows.
+          ;(value.rooms as Map<string, RoomMirrorState>).set(roomState.roomId, nextState)
+          ;(value.gaps as Map<string, MirrorGap>).delete(roomState.roomId)
+          recordHistory(value, roomState.roomId, nextState.roster, now)
+          return value
         })
-
-        return {
-          accepted: true,
-          roster: resolved.next,
-          full: frame.kind === 'full',
-        } satisfies Acceptance
+        return { accepted: true, state: nextState, snapshot: true } satisfies MirrorApplyOutcome
       })
 
-    const forget: TelemetryStoreShape['forget'] = (roomId) =>
+    const applyDelta: MirrorStoreShape['applyDelta'] = (input) =>
+      Effect.gen(function* () {
+        const { delta, nodeId, connectedAt, rooms, now } = input
+        const room = yield* rooms.room(delta.roomId)
+        if (room === undefined) {
+          return rejected({ reason: 'unknown_room', seq: delta.seq }, true)
+        }
+        if (room.nodeId !== nodeId) {
+          return rejected({ reason: 'wrong_owner', seq: delta.seq }, false)
+        }
+        const current = yield* Ref.get(ref)
+        const previous = current.rooms.get(delta.roomId)
+        if (previous === undefined || previous.connectedAt !== connectedAt) {
+          const rejection: Rejection = { reason: 'stale_epoch', seq: delta.seq }
+          yield* recordGap(delta.roomId, now, rejection)
+          return rejected(rejection, true)
+        }
+        if (delta.baseSeq !== previous.seq || delta.seq !== delta.baseSeq + 1) {
+          const rejection: Rejection = {
+            reason: 'sequence_gap',
+            seq: delta.seq,
+            detail: { baseSeq: delta.baseSeq, expected: previous.seq },
+          }
+          yield* recordGap(delta.roomId, now, rejection)
+          return rejected(rejection, true)
+        }
+        const resolved = yield* resolvePlayers({
+          incoming: delta.upsert,
+          base: previous.roster,
+          rooms,
+          seq: delta.seq,
+          remove: delta.remove,
+        })
+        if (!('next' in resolved)) {
+          yield* recordGap(delta.roomId, now, resolved)
+          return rejected(resolved, true)
+        }
+        const occupancy = checkOccupancy(delta.occupancy, resolved.next.size, delta.seq)
+        if (occupancy !== undefined) {
+          yield* recordGap(delta.roomId, now, occupancy)
+          return rejected(occupancy, true)
+        }
+        const nextState: RoomMirrorState = {
+          roomId: delta.roomId,
+          nodeId,
+          connectedAt,
+          seq: delta.seq,
+          roster: resolved.next,
+          occupancy: delta.occupancy,
+        }
+        yield* Ref.update(ref, (value) => {
+          ;(value.rooms as Map<string, RoomMirrorState>).set(delta.roomId, nextState)
+          ;(value.gaps as Map<string, MirrorGap>).delete(delta.roomId)
+          recordHistory(value, delta.roomId, nextState.roster, now)
+          return value
+        })
+        return { accepted: true, state: nextState, snapshot: false } satisfies MirrorApplyOutcome
+      })
+
+    const forget: MirrorStoreShape['forget'] = (roomId) =>
       Effect.asVoid(
-        Ref.update(ref, (value) => ({
-          rooms: new Map([...value.rooms].filter(([id]) => id !== roomId)),
-          gaps: new Map([...value.gaps].filter(([id]) => id !== roomId)),
-        })),
+        Ref.update(ref, (value) => {
+          mutableRooms(value).delete(roomId)
+          mutableGaps(value).delete(roomId)
+          for (const [playerId, entry] of value.history) {
+            if (entry.roomId === roomId) mutableHistory(value).delete(playerId)
+          }
+          return value
+        }),
       )
 
-    const clearGap: TelemetryStoreShape['clearGap'] = (roomId) =>
+    const clearGap: MirrorStoreShape['clearGap'] = (roomId) =>
       Ref.modify(ref, (value: StoreState): readonly [boolean, StoreState] => {
         if (!value.gaps.has(roomId)) return [false, value]
-        const gaps = new Map(value.gaps)
-        gaps.delete(roomId)
-        return [true, { ...value, gaps }]
+        mutableGaps(value).delete(roomId)
+        return [true, value]
       })
 
-    return { state, gap, gapRooms, roster, apply, forget, clearGap } satisfies TelemetryStoreShape
+    return {
+      state,
+      gap,
+      gapRooms,
+      roster,
+      timestamps,
+      applySnapshot,
+      applyDelta,
+      forget,
+      clearGap,
+    } satisfies MirrorStoreShape
   })
 
 export const telemetryStoreLayer = () => Layer.effect(TelemetryStore, makeTelemetryStore())

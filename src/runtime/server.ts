@@ -3,7 +3,15 @@ import { getRequestListener } from '@hono/node-server'
 import type { Duplex } from 'node:stream'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { Effect } from 'effect'
-import { ResultCode } from '@that-sky/qwd-protocol'
+import {
+  ResultCode,
+  commandFrame,
+  encodeFrame,
+  parseNodeFrame,
+  pingFrame,
+  type NodeFrame,
+  type RoomId,
+} from '@that-sky/qwd-protocol'
 import type { Config } from '../config/config.js'
 import { Auth } from '../http/auth.js'
 import { createHttpApp, type HttpDeps } from '../http/routes.js'
@@ -12,7 +20,8 @@ import { EventApplier, type EventApplierShape } from '../node/event-applier.js'
 import { Moves, type MovesShape } from '../move/moves.js'
 import { CommandError, type PendingCommandsShape } from '../node/pending-commands.js'
 import { DebugLog, type DebugLogShape } from '../http/debug-log.js'
-import { nodeWire } from './wire.js'
+import { NodeRegistry, type NodeRegistryShape } from '../node/node-registry.js'
+import { Metrics, type MetricsShape } from '../metrics/metrics.js'
 
 /**
  * The process boundary.
@@ -25,6 +34,17 @@ import { nodeWire } from './wire.js'
  * for one reason: authentication has to happen *before* a WebSocket exists. A
  * socket that is accepted and then closed has already allocated state for a peer
  * that should never have been admitted.
+ *
+ * Control plane v2 adds three transport-level behaviours here:
+ *
+ *   - **ping/pong**: the manager probes every live socket and measures its
+ *     round-trip time. A node that stops answering is dropped, so a half-open
+ *     TCP connection cannot keep a dead room visible.
+ *   - **resync**: when a mirror frame breaks the sequence chain, the manager
+ *     sends `room.resync` once (with a small backoff) instead of spamming it per
+ *     offending frame.
+ *   - **instant failure**: when a socket closes, every pending command addressed
+ *     to that node fails at once rather than waiting out its timeout.
  */
 
 export interface RuntimeDeps {
@@ -34,6 +54,8 @@ export interface RuntimeDeps {
   readonly moves: MovesShape
   readonly pending: PendingCommandsShape
   readonly debugLog: DebugLogShape
+  readonly nodes?: NodeRegistryShape | undefined
+  readonly metrics?: MetricsShape | undefined
   readonly http: Omit<HttpDeps, 'config' | 'auth' | 'isShuttingDown'>
   readonly auth: HttpDeps['auth']
 }
@@ -53,12 +75,41 @@ export const rejectUpgrade = (socket: Duplex, status: number, message: string): 
   socket.destroy()
 }
 
+/** How long a node may stay silent before its socket is dropped. */
+const NODE_SILENCE_LIMIT_MS = 20_000
+/** How often a live node is probed. */
+const PING_INTERVAL_MS = 4_000
+/** Minimum spacing between two resync requests for the same room. */
+const RESYNC_BACKOFF_MS = 1_000
+/**
+ * Ids used by manager-initiated control commands and pings that nobody waits on.
+ *
+ * Live commands are allocated from 1 upward, so these values are never handed
+ * to a correlated command. A counter is used instead of a fixed constant so
+ * every frame carries a distinct id — the node caches command results by id
+ * and rejects a reused id whose content differs (e.g. a later resync for a
+ * different room, or a later ping with a new timestamp).
+ */
+let uncorrelatedSequence = Number.MAX_SAFE_INTEGER - 1_000_000
+const nextUncorrelatedId = (): number => {
+  uncorrelatedSequence = uncorrelatedSequence >= Number.MAX_SAFE_INTEGER
+    ? Number.MAX_SAFE_INTEGER - 1_000_000
+    : uncorrelatedSequence + 1
+  return uncorrelatedSequence
+}
+
+const nowMs = (): number => Date.now()
+
 export const makeRuntime = (deps: RuntimeDeps) =>
   Effect.sync(() => {
     const { config } = deps
     let shuttingDown = false
     const sockets = new Set<Duplex>()
     const nodeSockets = new Set<WebSocket>()
+    /** Last time any frame (including pong) arrived on each socket. */
+    const lastActivity = new WeakMap<WebSocket, number>()
+    /** Per-socket: rooms for which a resync was recently requested. */
+    const resyncRequestedAt = new WeakMap<WebSocket, Map<string, number>>()
 
     const app = createHttpApp({
       config,
@@ -118,6 +169,7 @@ export const makeRuntime = (deps: RuntimeDeps) =>
     ): void => {
       nodeServer.handleUpgrade(request, socket, head, (ws) => {
         nodeSockets.add(ws)
+        lastActivity.set(ws, nowMs())
         ws.once('close', () => nodeSockets.delete(ws))
 
         let closed = false
@@ -156,7 +208,7 @@ export const makeRuntime = (deps: RuntimeDeps) =>
             handlers: {
               onAck: () => Effect.void,
               onInvalid: () => Effect.void,
-              onEvent: () => Effect.void,
+              onFrame: () => Effect.void,
               onConnect: () => Effect.void,
               onDisconnect: () => Effect.void,
             },
@@ -165,8 +217,9 @@ export const makeRuntime = (deps: RuntimeDeps) =>
 
         ws.on('message', (data, isBinary) => {
           if (closed || shuttingDown) return
+          lastActivity.set(ws, nowMs())
           void Effect.runPromise(
-            handleFrame(data, isBinary, session).pipe(
+            handleFrame(data, isBinary, session, ws).pipe(
               // A frame that cannot be processed is a fact worth keeping: it is
               // the difference between "the node sent nonsense" and "the manager
               // threw it away".
@@ -182,9 +235,25 @@ export const makeRuntime = (deps: RuntimeDeps) =>
           )
         })
 
+        ws.on('pong', () => {
+          lastActivity.set(ws, nowMs())
+        })
+
         ws.on('close', () => {
           closed = true
-          void Effect.runPromise(deps.gateway.close(session.nodeId, 'socket closed'))
+          void Effect.runPromise(
+            Effect.gen(function* () {
+              yield* deps.pending.failNode(
+                session.nodeId,
+                new CommandError({
+                  message: `node ${session.nodeId} disconnected`,
+                  code: ResultCode.NODE_UNAVAILABLE,
+                  nodeId: session.nodeId,
+                }),
+              )
+              yield* deps.gateway.close(session.nodeId, 'socket closed')
+            }),
+          )
         })
         ws.on('error', () => {
           closed = true
@@ -192,11 +261,40 @@ export const makeRuntime = (deps: RuntimeDeps) =>
       })
     }
 
+    /** Ask a node for a fresh snapshot; rate-limited per room. */
+    const requestResync = (ws: WebSocket, session: NodeSession, roomId: RoomId): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        let requested = resyncRequestedAt.get(ws)
+        if (requested === undefined) {
+          requested = new Map()
+          resyncRequestedAt.set(ws, requested)
+        }
+        const now = nowMs()
+        if (now - (requested.get(roomId) ?? 0) < RESYNC_BACKOFF_MS) return
+        requested.set(roomId, now)
+        if (ws.readyState !== ws.OPEN) return
+        // A resync is an uncorrelated side-channel command: it is sent with a
+        // reserved id that is never tracked as a pending command.
+        ws.send(
+          encodeFrame(commandFrame(nextUncorrelatedId(), { _tag: 'room.resync', roomId, reason: 'sequence_gap' })),
+          () => undefined,
+        )
+        if (deps.metrics !== undefined) yield* deps.metrics.increment('mirrorResyncs')
+        yield* deps.debugLog.record({
+          category: 'telemetry',
+          event: 'mirror.resync_requested',
+          message: `requested a full snapshot for ${roomId}`,
+          roomId,
+          nodeId: session.nodeId,
+        })
+      })
+
     /** Parse one frame and route it to the fact it carries. */
     const handleFrame = (
       data: unknown,
       isBinary: boolean,
       session: NodeSession,
+      ws: WebSocket,
     ): Effect.Effect<void, CommandError> =>
       Effect.gen(function* () {
         if (isBinary) {
@@ -212,68 +310,106 @@ export const makeRuntime = (deps: RuntimeDeps) =>
           ? data.toString('utf8')
           : Buffer.from(data as ArrayBuffer).toString('utf8')
 
-        const parsed = nodeWire.parse(text)
-        if (parsed.kind === 'invalid') {
+        const parsed = parseNodeFrame(text)
+        if (!parsed.ok) {
           yield* deps.debugLog.record({
             category: 'node',
             event: 'node.frame_invalid',
-            message: `invalid frame: ${parsed.reason}`,
+            message: `invalid frame: ${parsed.message}`,
             nodeId: session.nodeId,
             data: { sample: text.slice(0, 256) },
           })
           return
         }
 
-        if (parsed.kind === 'ack') {
-          const matched = yield* deps.pending.resolve(parsed.ack, session.nodeId)
+        const frame: NodeFrame = parsed.frame
+        if (frame._tag === 'ack') {
+          const matched = yield* deps.pending.resolve(frame, session.nodeId)
           if (!matched) {
             yield* deps.debugLog.record({
               category: 'node',
               event: 'node.ack_unmatched',
-              message: `ack ${parsed.ack.id} did not match an outstanding command`,
+              message: `ack ${frame.id} did not match an outstanding command`,
               nodeId: session.nodeId,
             })
           }
           return
         }
 
+        if (frame._tag === 'pong') {
+          const rtt = Math.max(0, nowMs() - frame.echo)
+          if (deps.nodes !== undefined) yield* deps.nodes.noteRtt(session.nodeId, rtt)
+          if (deps.metrics !== undefined) {
+            yield* deps.metrics.setLabeledGauge('nodeRttMs', [session.nodeId], rtt)
+          }
+          return
+        }
+
         const outcome = yield* deps.applier.apply({
-          event: parsed.event,
+          frame,
           context: { nodeId: session.nodeId, connectedAt: session.connectedAt },
         })
-        if (!outcome.applied && outcome.reason !== undefined && config.debug.verbose) {
-          yield* deps.debugLog.record({
-            category: 'node',
-            event: 'node.event_ignored',
-            message: `event ignored: ${outcome.reason}`,
-            nodeId: session.nodeId,
-          })
+        if (outcome.conflict) {
+          // Tell the node its room id is taken; it regenerates and re-announces.
+          if (frame._tag === 'hello') {
+            ws.send(
+              encodeFrame(commandFrame(nextUncorrelatedId(), { _tag: 'room.id_conflict', roomId: frame.roomId })),
+              () => undefined,
+            )
+          }
+          return
+        }
+        if (!outcome.applied) {
+          if (outcome.resync && frame._tag !== 'hello') {
+            const roomId =
+              frame._tag === 'snapshot'
+                ? frame.state.roomId
+                : frame._tag === 'delta'
+                  ? frame.roomId
+                  : undefined
+            if (roomId !== undefined) yield* requestResync(ws, session, roomId)
+          }
+          if (outcome.reason !== undefined && config.debug.verbose) {
+            yield* deps.debugLog.record({
+              category: 'node',
+              event: 'node.frame_ignored',
+              message: `frame ignored: ${outcome.reason}`,
+              nodeId: session.nodeId,
+            })
+          }
+          return
         }
 
         // Movement facts live in the transaction, not the room view.
-        switch (parsed.event._tag) {
-          case 'move.result':
-            yield* deps.moves.noteMoveResult({
-              moveId: parsed.event.moveId,
-              accepted: parsed.event.accepted,
-              movedPlayerIds: parsed.event.movedPlayerIds,
-              failedPlayerIds: parsed.event.failedPlayerIds,
-            })
-            break
-          case 'move.completed':
-            yield* deps.moves.noteCompleted({
-              moveId: parsed.event.moveId,
-              admittedPlayerIds: parsed.event.admittedPlayerIds,
-            })
-            break
-          case 'player.leave':
-            yield* deps.moves.noteDeparted({
-              roomId: parsed.event.roomId,
-              playerId: parsed.event.player,
-            })
-            break
-          default:
-            break
+        if (frame._tag === 'notify') {
+          switch (frame.event._tag) {
+            case 'move.result':
+              yield* deps.moves.noteMoveResult({
+                moveId: frame.event.moveId,
+                accepted: frame.event.accepted,
+                movedPlayerIds: frame.event.movedPlayerIds,
+                failedPlayerIds: frame.event.failedPlayerIds,
+              })
+              break
+            case 'move.completed':
+              yield* deps.moves.noteCompleted({
+                moveId: frame.event.moveId,
+                admittedPlayerIds: frame.event.admittedPlayerIds,
+              })
+              break
+            default:
+              break
+          }
+        }
+        if (frame._tag === 'delta') {
+          const removed = frame.remove
+          if (removed.length > 0) {
+            // The source of a move is told when its players left through the
+            // mirror's removals; report each one to the move layer.
+            for (const playerId of removed) {
+              yield* deps.moves.noteDeparted({ roomId: frame.roomId, playerId })
+            }
+          }
         }
       })
 
@@ -325,7 +461,32 @@ export const makeRuntime = (deps: RuntimeDeps) =>
         : { host: config.http.host, port: config.http.port }
     })
 
-    return { start, stop, address } satisfies Runtime
+    /** Probe every node socket and drop one that has been silent too long. */
+    const heartbeat = setInterval(() => {
+      if (shuttingDown) return
+      const now = nowMs()
+      for (const ws of nodeSockets) {
+        if (ws.readyState !== ws.OPEN) continue
+        if (now - (lastActivity.get(ws) ?? now) > NODE_SILENCE_LIMIT_MS) {
+          // Half-open socket: terminate so the node list stops advertising it.
+          ws.terminate()
+          continue
+        }
+        try {
+          ws.ping()
+          ws.send(encodeFrame(pingFrame({ id: nextUncorrelatedId(), at: now })), () => undefined)
+        } catch {
+          ws.terminate()
+        }
+      }
+    }, PING_INTERVAL_MS)
+    heartbeat.unref()
+
+    return {
+      start,
+      stop: Effect.ensuring(stop, Effect.sync(() => clearInterval(heartbeat))),
+      address,
+    } satisfies Runtime
   })
 
 export type { Auth, DebugLog, Moves, EventApplier, NodeGateway }

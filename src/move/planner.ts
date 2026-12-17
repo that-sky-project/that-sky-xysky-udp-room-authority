@@ -1,4 +1,4 @@
-import { MAX_MOVE_GROUP, ROOM_CAPACITY } from '@that-sky/qwd-protocol'
+import { MAX_MOVE_GROUP, ROOM_CAPACITY, type PlayerStatus } from '@that-sky/qwd-protocol'
 import { roomActivity, type ActivityPlayer, type RoomActivity } from './activity.js'
 
 /**
@@ -91,7 +91,7 @@ export interface PlannablePlayer extends ActivityPlayer {
   readonly sessionId?: string | undefined
   readonly lvSeq?: number | undefined
   readonly levelId?: number | undefined
-  readonly status?: 'ACTIVE' | 'MOVING' | undefined
+  readonly status?: PlayerStatus | undefined
   /** When this player last changed level, if known. */
   readonly levelChangedAt?: number | undefined
   /** When this player last joined a room, if known. */
@@ -264,6 +264,10 @@ export const planIsolation = (
 
     const group = boundGroup(players)
     if (group.length === 0) continue
+    // A hard bond (>= 0.9 either way) is a commitment: the peer must travel
+    // too or neither moves. A group that would leave a bonded mate behind is
+    // never planned — the source node would reject the commit anyway.
+    if (bondedPeerOutside(group.map((player) => player.playerId), source.physical) !== undefined) continue
 
     const destination = pickIsolationTarget(levelId, source.roomId, targets, claimedTargets, group.length)
     if (destination === undefined) continue
@@ -338,6 +342,8 @@ export const planMerge = (
 
     const movable = boundGroup(players.slice(0, target.freeSlots))
     if (movable.length === 0) continue
+    // Same rule as isolation: a merge must not separate a hard-bonded pair.
+    if (bondedPeerOutside(movable.map((player) => player.playerId), source.physical) !== undefined) continue
 
     const clusterMembers = clusterOf(movable, source.players, options, now)
     const split = splitCount(movable, clusterMembers)
