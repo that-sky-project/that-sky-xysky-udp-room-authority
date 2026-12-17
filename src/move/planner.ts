@@ -406,7 +406,7 @@ export const planMerge = (
     // especially a bonded/hand-holding pair — is exactly the "one of us got
     // crossed over" failure. A group larger than one wire batch simply waits.
     if (players.length > MAX_MOVE_GROUP) continue
-    const destinations = mergeTargets(source.roomId, levelId, targets, sourceActivity, options, source, sparse)
+    const destinations = mergeTargets(source.roomId, levelId, targets, sourceActivity, options, source, sparse, players.length)
     if (destinations.length === 0) continue
 
     let chosen: { target: TargetRoom; movable: ReadonlyArray<PlannablePlayer>; gain: number } | undefined
@@ -421,12 +421,19 @@ export const planMerge = (
 
       const clusterMembers = clusterOf(movable, source.players, options, now)
       const split = splitCount(movable, clusterMembers)
-      const capacityGain = (target.room.occupancy - source.occupancy) * 0.45
+      // Packing gain: how many players come together in one room. Using
+      // min(source, target) treats a 3-player room and a 5-player room the
+      // same as 5->3, instead of rejecting a valid merge merely because the
+      // target currently holds fewer players than the source.
+      const capacityGain =
+        Math.min(ROOM_CAPACITY, source.occupancy + target.room.occupancy) -
+        Math.max(source.occupancy, target.room.occupancy)
+      const packingGain = Math.max(0, capacityGain) * 0.45
       const staleGain = (1 - sourceActivity.freshness) * 0.35
       const cohesionGain = target.activity.activity * 0.2
       const sizeCost = 0.1 * movable.length
       const splitCost = split * options.clusterSplitPenalty
-      const gain = capacityGain + staleGain + cohesionGain - sizeCost - splitCost
+      const gain = packingGain + staleGain + cohesionGain - sizeCost - splitCost
       if (gain > (chosen?.gain ?? options.minimumGain)) chosen = { target, movable, gain }
     }
     if (chosen === undefined && sparse && players.length > 0) {
@@ -485,16 +492,19 @@ const mergeTargets = (
   options: PlannerOptions,
   source: PlanRoom,
   relaxActivity: boolean,
+  groupSize: number,
 ): ReadonlyArray<TargetRoom> => {
   const usable = targets.filter((target) => {
     if (target.room.roomId === sourceRoomId) return false
     if (target.room.draining) return false
-    if (effectiveFreeSlots(target) <= 0) return false
+    // The target must fit the whole travelling group. A 5-person room and a
+    // 4-person room can never merge (5 + 4 > 8); filtering the target here
+    // lets the planner move on and look for another same-level room that can.
+    if (effectiveFreeSlots(target) < groupSize) return false
     if (hasProtectedLevel(target.room, options.protectedLevels)) return false
     // Sparse rooms consolidate with any same-level room, even if the target
     // is currently quieter (its players may simply not have fresh states).
     if (!relaxActivity && target.activity.activity <= sourceActivity.activity + 0.05) return false
-    if (target.room.occupancy < source.occupancy) return false
     const levels = levelsIn(target.room)
     if (levels.size === 0) {
       // An empty target is only acceptable if it is genuinely empty (no

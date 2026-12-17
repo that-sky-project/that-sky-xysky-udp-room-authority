@@ -540,7 +540,6 @@ describe('target capacity and oscillation guards', () => {
 
   it('enforces the remigrate cooldown before moving the same player again', async () => {
     const harness = await build({ planner: { ...OPTIONS.planner, remigrateCooldownMs: 20_000 } })
-    const now = Date.now()
     await Effect.runPromise(
       Effect.gen(function* () {
         yield* seedRoom(harness, 'r1', 'n1', [
@@ -550,6 +549,9 @@ describe('target capacity and oscillation guards', () => {
         yield* seedRoom(harness, 'r2', 'n2', [])
       }),
     )
+    // Read the clock after seeding: player observations use Date.now() and
+    // must never look like they arrived in the future.
+    const now = Date.now() + 1_000
     expect(await harness.run(now)).toBe(1)
     // The mock store does not apply the move; the scheduler still remembers
     // that p1 moved and must not move it again inside the cooldown.

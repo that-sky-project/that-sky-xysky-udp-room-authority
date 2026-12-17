@@ -485,3 +485,39 @@ describe('capacity and batch safety', () => {
     if (outcome.kind === 'plan') expect(outcome.plan.targetRoomId).toBe('right')
   })
 })
+
+describe('merge target capacity for whole groups', () => {
+  it('never merges a 5-player room with a 4-player room (exceeds capacity 8)', () => {
+    const five = Array.from({ length: 5 }, (_, i) => player({ playerId: `a${i}`, levelId: 1, receivedAt: NOW - 5_000, stateAt: NOW - 5_000 }))
+    const four = Array.from({ length: 4 }, (_, i) => player({ playerId: `b${i}`, levelId: 1, position: [i + (i % 2) * 100, 1, 1] }))
+    const source = room({ roomId: 'r5', players: five })
+    const destination = room({ roomId: 'r4', players: four })
+    const outcome = planMerge(source, activityOf(source, NOW), [target(destination)], OPTIONS, NOW)
+    expect(outcome).toEqual({ kind: 'none', reason: 'no_gain' })
+  })
+
+  it('picks another same-level room that can hold the whole group', () => {
+    const five = Array.from({ length: 5 }, (_, i) => player({ playerId: `a${i}`, levelId: 1, receivedAt: NOW - 5_000, stateAt: NOW - 5_000 }))
+    const three = Array.from({ length: 3 }, (_, i) => player({ playerId: `b${i}`, levelId: 1, position: [i * 0.1, 1, 1], velocity: 5 }))
+    const four = Array.from({ length: 4 }, (_, i) => player({ playerId: `c${i}`, levelId: 1, position: [i * 0.1, 1, 1], velocity: 5 }))
+    const source = room({ roomId: 'r5', players: five })
+    const destination4 = room({ roomId: 'r4', players: four })
+    const destination3 = room({ roomId: 'r3', players: three })
+    const outcome = planMerge(source, activityOf(source, NOW), [target(destination4), target(destination3)], OPTIONS, NOW)
+    expect(outcome.kind).toBe('plan')
+    if (outcome.kind === 'plan') {
+      expect(outcome.plan.targetRoomId).toBe('r3')
+      expect(outcome.plan.playerIds).toHaveLength(5)
+    }
+  })
+
+  it('plans 3 players into a 5-player room (8 total)', () => {
+    const three = Array.from({ length: 3 }, (_, i) => player({ playerId: `a${i}`, levelId: 1, receivedAt: NOW - 5_000, stateAt: NOW - 5_000 }))
+    const five = Array.from({ length: 5 }, (_, i) => player({ playerId: `b${i}`, levelId: 1, velocity: 5, position: [i * 0.2, 1, 1] }))
+    const source = room({ roomId: 'r3', players: three })
+    const destination = room({ roomId: 'r5', players: five })
+    const outcome = planMerge(source, activityOf(source, NOW), [target(destination)], OPTIONS, NOW)
+    expect(outcome.kind).toBe('plan')
+    if (outcome.kind === 'plan') expect(outcome.plan.playerIds).toHaveLength(3)
+  })
+})
