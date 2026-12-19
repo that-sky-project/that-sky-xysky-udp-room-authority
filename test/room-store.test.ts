@@ -144,6 +144,39 @@ describe('player locations', () => {
     expect(accepted).toBe(false)
   })
 
+  it('accepts a reconnect with a new session and a reset generation', async () => {
+    const result = await withStore((store) =>
+      Effect.gen(function* () {
+        yield* store.putRoom(room())
+        yield* store.putPlayer(player({ sessionId: 's1', lvSeq: 5, level: 7 }))
+        const accepted = yield* store.putPlayer(player({ sessionId: 's2', lvSeq: 1, level: 42 }))
+        const location = yield* store.location('p1')
+        return { accepted, location }
+      }),
+    )
+    expect(result.accepted).toBe(true)
+    expect(result.location?.sessionId).toBe('s2')
+    expect(result.location?.level).toBe(42)
+  })
+
+  it('does not let a lagging MOVING snapshot pull a migrated player back', async () => {
+    const result = await withStore((store) =>
+      Effect.gen(function* () {
+        yield* store.putRoom(room({ roomId: 'r1' }))
+        yield* store.putRoom(room({ roomId: 'r2' }))
+        yield* store.putPlayer(player({ roomId: 'r1', sessionId: 's1', lvSeq: 5, level: 7 }))
+        // The target records the arrival first.
+        yield* store.putPlayer(player({ roomId: 'r2', sessionId: 's1', lvSeq: 5, level: 7 }))
+        // The source then reports the same player as MOVING.
+        const stale = yield* store.putPlayer(player({ roomId: 'r1', sessionId: 's1', lvSeq: 5, level: 7, status: 'MOVING' }))
+        const location = yield* store.location('p1')
+        return { stale, location }
+      }),
+    )
+    expect(result.stale).toBe(false)
+    expect(result.location?.roomId).toBe('r2')
+  })
+
   it('keeps a departing player visible during the grace window', async () => {
     const result = await withStore((store) =>
       Effect.gen(function* () {

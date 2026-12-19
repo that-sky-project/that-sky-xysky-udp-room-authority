@@ -97,6 +97,17 @@ const TARGET_RETRYABLE = new Set<number>([
   ResultCode.NOT_FOUND,
 ])
 
+/** Cool-down for a rejected plan (for example a bonded-peer conflict). */
+const REJECTED_PLAN_COOLDOWN_MS = 15_000
+
+interface RejectedPlan {
+  readonly at: number
+  readonly errors: number
+}
+
+const planKey = (plan: MovePlan): string =>
+  `${plan.sourceRoomId}:${[...plan.playerIds].sort().join(',')}:${plan.levelId ?? ''}:${plan.reason}`
+
 interface PlanningView {
   readonly rooms: ReadonlyArray<PlanRoom>
   readonly targets: ReadonlyArray<TargetRoom>
@@ -124,6 +135,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
     const { rooms, telemetry, moves, debugLog } = deps
     const stability = yield* Ref.make<ReadonlyMap<string, StabilityRecord>>(new Map())
     const memory = yield* Ref.make<ReadonlyMap<string, MoveMemory>>(new Map())
+    const rejectedPlans = yield* Ref.make<ReadonlyMap<string, RejectedPlan>>(new Map())
     const running = yield* Ref.make(false)
 
     /** Build the planning view for every known room. */
@@ -277,6 +289,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
         let budget = options.budgetPerCycle
         let attempts = 0
         const started = Date.now()
+        const rejected = yield* Ref.get(rejectedPlans)
 
         const targetBlockedFor = (plan: MovePlan, targetRoomId: string): boolean =>
           plan.playerIds.some((playerId) => {
@@ -293,8 +306,19 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
           if (Date.now() - started >= options.maxCycleMs) break
           if (plan.playerIds.length === 0 || plan.playerIds.length > MAX_MOVE_GROUP) continue
           if (plan.playerIds.length > budget) continue
-          if (claimedRooms.has(plan.sourceRoomId)) continue
+          // A mixed source room may have several disjoint minority groups to
+          // isolate in the same cycle; do not skip the second plan merely
+          // because its source room is already claimed. Player/target overlap
+          // is prevented by claimedPlayers and claimedRooms below.
           if (busyRooms.has(plan.sourceRoomId)) continue
+          const rejectionKey = planKey(plan)
+          const lastRejection = rejected.get(rejectionKey)
+          if (
+            lastRejection !== undefined &&
+            now - lastRejection.at < REJECTED_PLAN_COOLDOWN_MS * Math.min(4, lastRejection.errors)
+          ) {
+            continue
+          }
           if (plan.playerIds.some((playerId) => claimedPlayers.has(playerId) || busyPlayers.has(playerId))) {
             continue
           }
@@ -310,6 +334,12 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
           )
           if (candidates.length === 0) continue
 
+          // `claimedRooms` tracks rooms already claimed as execution sources or
+          // targets so another plan cannot pick them as a target and no two
+          // plans fight over the same room. Multiple plans from the same
+          // mixed source room are still allowed (the source check above was
+          // removed); the source is marked claimed below when the first plan
+          // starts.
           claimedRooms.add(plan.sourceRoomId)
           for (const playerId of plan.playerIds) claimedPlayers.add(playerId)
           const rejectedTargets = new Set<string>()
@@ -334,6 +364,14 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
             if (outcome._tag === 'Failure') {
               rejectedTargets.add(targetRoomId)
               unavailableRooms.add(targetRoomId)
+              yield* Ref.update(rejectedPlans, (current: ReadonlyMap<string, RejectedPlan>) => {
+                const next = new Map(current)
+                next.set(rejectionKey, {
+                  at: now,
+                  errors: Math.min(8, (next.get(rejectionKey)?.errors ?? 0) + 1),
+                })
+                return next
+              })
               yield* debugLog.record({
                 category: 'move',
                 event: 'move.rejected',
@@ -384,6 +422,18 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
               claimedRooms.add(targetRoomId)
               break
             }
+            // A transaction that ran and ended in the failed state (for
+            // example the deadline passed without the client arriving) must
+            // back off like a rejected plan; otherwise the scheduler re-issues
+            // the same move every cycle and floods the log.
+            yield* Ref.update(rejectedPlans, (current: ReadonlyMap<string, RejectedPlan>) => {
+              const next = new Map(current)
+              next.set(rejectionKey, {
+                at: now,
+                errors: Math.min(8, (next.get(rejectionKey)?.errors ?? 0) + 1),
+              })
+              return next
+            })
             // A transaction that ran and ended in the failed state may have
             // touched the source players; do not start a second attempt for the
             // same group in the same cycle.

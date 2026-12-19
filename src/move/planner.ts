@@ -257,12 +257,36 @@ export type PlanOutcome =
   | { readonly kind: 'none'; readonly reason: string }
 
 /**
+ * A room whose composition was just disturbed by a level change is settling.
+ *
+ * The changed player is already blocked by `eligibilityOf`, but the rest of
+ * the room must wait too: otherwise the group that stayed behind would be
+ * moved out immediately, undoing the player's deliberate map transition and
+ * causing exactly the kind of cross-map churn that looks like "串线".
+ */
+export const compositionSettling = (
+  room: PlanRoom,
+  options: PlannerOptions,
+  now: number,
+): boolean =>
+  room.physical.some(
+    (player) =>
+      player.levelChangedAt !== undefined &&
+      player.levelChangedAt + options.levelChangeCooldownMs > now,
+  )
+
+/**
  * Plan isolation moves for one room.
  *
  * A room with one level produces nothing. A room with several produces one plan
  * per minority level, each pairing the group with the best destination: a room
- * already on that level, otherwise an empty one. Mixed rooms are never a
- * target, so repeated application converges.
+ * already on that level (preferring the fullest one that can hold the whole
+ * group), otherwise an empty one. Mixed rooms are never a target, so repeated
+ * application converges.
+ *
+ * The split is mandatory, but which level keeps the room is flexible: the
+ * largest level is preferred, and if every minority group lacks a destination
+ * the planner retries by keeping another level so the room still converges.
  */
 export const planIsolation = (
   source: PlanRoom,
@@ -270,71 +294,107 @@ export const planIsolation = (
   options: PlannerOptions,
   now: number,
 ): ReadonlyArray<MovePlan> => {
-  const plans: MovePlan[] = []
+  if (source.draining) return []
   const protectedRoom = hasProtectedLevel(source, options.protectedLevels)
   const levels = levelsIn(source)
 
-  if (!protectedRoom && levels.size < 2) return plans
+  if (!protectedRoom && levels.size < 2) return []
+  if (compositionSettling(source, options, now)) return []
 
-  const keep = protectedRoom ? undefined : retainedLevel(source)
-  const groups = movableByLevel(source, options, now)
-  const claimedTargets = new Set<string>()
-
-  for (const [levelId, players] of groups) {
-    if (keep !== undefined && levelId === keep) continue
-    if (protectedRoom) {
-      // In a quarantined room every non-protected level is moved out.
-      if (options.protectedLevels.has(levelId)) continue
-    } else if (players.length < options.isolationMinPlayers) {
-      continue
-    }
-    // Every physical player on the moving level must travel in this one
-    // batch. If one of them is still settling or mid-transition, wait for it
-    // instead of separating it from the rest of its party.
-    const allAtLevel = source.physical.filter((player) => player.levelId === levelId)
-    if (allAtLevel.length !== players.length) continue
-
-    const group = players
-    if (group.length === 0) continue
-    // A single wire move carries at most seven players, so a level group
-    // larger than that cannot travel as one batch. Never partially move a
-    // group here: splitting a pair or a party is what players report as being
-    // "crossed over" while changing maps.
-    if (group.length > MAX_MOVE_GROUP) continue
-    // A hard bond (>= 0.9 either way) is a commitment: the peer must travel
-    // too or neither moves. A group that would leave a bonded mate behind is
-    // never planned — the source node would reject the commit anyway.
-    if (bondedPeerOutside(group.map((player) => player.playerId), source.physical) !== undefined) continue
-
-    const destinations = isolationTargets(levelId, source.roomId, targets, claimedTargets, group.length)
-    // The target must be able to hold the whole group up front; partially
-    // splitting a group would strand the rest in a mixed room.
-    const destination = destinations.find((entry) => effectiveFreeSlots(entry) >= group.length)
-    if (destination === undefined) continue
-    claimedTargets.add(destination.room.roomId)
-    plans.push({
-      playerIds: group.map((player) => player.playerId),
-      sourceRoomId: source.roomId,
-      targetRoomId: destination.room.roomId,
-      reason: protectedRoom ? 'level_isolation' : 'level_isolation',
-      gain: 0,
-      levelId,
-      ...(destinations.length > 1
-        ? { alternativeTargets: destinations.slice(1).map((entry) => entry.room.roomId) }
-        : {}),
-    })
+  const physicalByLevel = new Map<number, PlannablePlayer[]>()
+  for (const player of source.physical) {
+    if (player.levelId === undefined) continue
+    const list = physicalByLevel.get(player.levelId) ?? []
+    list.push(player)
+    physicalByLevel.set(player.levelId, list)
   }
-  return plans
+  const movable = movableByLevel(source, options, now)
+
+  /** The complete travelling group for one level, or undefined when it cannot move as one batch. */
+  const completeGroup = (levelId: number): ReadonlyArray<PlannablePlayer> | undefined => {
+    const allAtLevel = physicalByLevel.get(levelId) ?? []
+    const players = movable.get(levelId) ?? []
+    if (players.length === 0 || players.length !== allAtLevel.length) return undefined
+    // A single wire move carries at most seven players; never split a group.
+    if (players.length > MAX_MOVE_GROUP) return undefined
+    // A hard bond (>= 0.9 either way) is a commitment: the peer must travel
+    // too or neither moves.
+    if (bondedPeerOutside(players.map((player) => player.playerId), source.physical) !== undefined) {
+      return undefined
+    }
+    return players
+  }
+
+  const plansFor = (movingLevels: ReadonlyArray<number>): { plans: MovePlan[]; blocked: number } => {
+    const plans: MovePlan[] = []
+    let blocked = 0
+    const claimedTargets = new Set<string>()
+    for (const levelId of movingLevels) {
+      const group = completeGroup(levelId)
+      if (group === undefined) continue
+      const destinations = isolationTargets(levelId, source.roomId, targets, claimedTargets, group.length, options)
+      const destination = destinations[0]
+      if (destination === undefined) {
+        blocked += 1
+        continue
+      }
+      claimedTargets.add(destination.room.roomId)
+      const alternativeTargets = destinations
+        .slice(1)
+        .filter((entry) => !claimedTargets.has(entry.room.roomId))
+        .map((entry) => entry.room.roomId)
+      plans.push({
+        playerIds: group.map((player) => player.playerId),
+        sourceRoomId: source.roomId,
+        targetRoomId: destination.room.roomId,
+        reason: 'level_isolation',
+        gain: 0,
+        levelId,
+        ...(alternativeTargets.length > 0 ? { alternativeTargets } : {}),
+      })
+    }
+    return { plans, blocked }
+  }
+
+  if (protectedRoom) {
+    // In a quarantined room every non-protected level is moved out.
+    const moving = [...physicalByLevel.keys()].filter((levelId) => !options.protectedLevels.has(levelId))
+    return plansFor(moving).plans
+  }
+
+  const keep = retainedLevel(source)
+  const movingFor = (keptLevel: number): number[] =>
+    [...physicalByLevel.keys()].filter((levelId) => levelId !== keptLevel)
+
+  const preferred = keep === undefined ? { plans: [], blocked: 0 } : plansFor(movingFor(keep))
+  if (preferred.plans.length > 0) return preferred.plans
+  // Only search for another level to keep when a complete group was blocked
+  // by destination availability. If the minority group is awaiting its settle
+  // window or crosses the batch/bond limit, the room must wait.
+  if (preferred.blocked === 0) return []
+
+  // The largest level could not release its minorities (for example its
+  // target rooms are full). Retry keeping another level so the room can still
+  // be split instead of staying mixed forever.
+  const fallbackKeeps = [...physicalByLevel.entries()]
+    .filter(([levelId]) => levelId !== keep)
+    .sort((left, right) => right[1].length - left[1].length || left[0] - right[0])
+    .map(([levelId]) => levelId)
+  for (const fallbackKeep of fallbackKeeps) {
+    const plans = plansFor(movingFor(fallbackKeep)).plans
+    if (plans.length > 0) return plans
+  }
+  return []
 }
 
 /**
  * Ranked destinations for a level that must leave a room.
  *
- * A room already on the moving level is preferred: it accepts the group
- * without creating a mixed room or fragmenting the cluster. An empty room is
- * the fallback, because it never creates a mixed room either, but it does
- * start a new room. Full rooms (including node-reserved slots) and mixed rooms
- * are never destinations.
+ * A room already on the moving level is preferred, and among those the one
+ * holding the most players that still has room for the whole group. An empty
+ * room is the fallback, because it never creates a mixed room either, but it
+ * does start a new room. Full rooms (including node-reserved slots), draining
+ * rooms, protected rooms and mixed rooms are never destinations.
  */
 const isolationTargets = (
   levelId: number,
@@ -342,17 +402,23 @@ const isolationTargets = (
   targets: ReadonlyArray<TargetRoom>,
   claimed: ReadonlySet<string>,
   size: number,
+  options: PlannerOptions,
 ): ReadonlyArray<TargetRoom> => {
   const usable = targets.filter(
     (target) =>
       target.room.roomId !== sourceRoomId &&
       !claimed.has(target.room.roomId) &&
+      !target.room.draining &&
+      !hasProtectedLevel(target.room, options.protectedLevels) &&
       effectiveFreeSlots(target) >= size,
   )
   const sameLevel = usable
     .filter((target) => {
-      const levels = levelsIn(target.room)
-      return levels.size === 1 && levels.has(levelId)
+      // Every physical occupant must be known to be on the moving level: a
+      // room with an unknown-level occupant could become mixed right after
+      // the move and bounce the group out again.
+      const occupants = target.room.physical
+      return occupants.length > 0 && occupants.every((player) => player.levelId === levelId)
     })
     .sort((left, right) => {
       if (right.room.occupancy !== left.room.occupancy) return right.room.occupancy - left.room.occupancy
@@ -383,13 +449,14 @@ export const planMerge = (
   if (hasProtectedLevel(source, options.protectedLevels)) {
     return { kind: 'none', reason: 'protected_level' }
   }
+  if (compositionSettling(source, options, now)) {
+    return { kind: 'none', reason: 'settling' }
+  }
   // A sparse room (at or below the configured threshold) is consolidated with
   // a same-level room regardless of activity pressure: a lone player after a
   // map change should not stay in a separate room.
   const sparse = source.occupancy <= options.sparseRoomThreshold
-  if (!sparse && sourceActivity.mergePressure < options.mergePressureThreshold) {
-    return { kind: 'none', reason: 'pressure_below_threshold' }
-  }
+  const pressureOk = sparse || sourceActivity.mergePressure >= options.mergePressureThreshold
   if (source.players.length === 0) return { kind: 'none', reason: 'empty' }
   if (source.players.length > ROOM_CAPACITY) return { kind: 'none', reason: 'oversized' }
 
@@ -406,7 +473,16 @@ export const planMerge = (
     // especially a bonded/hand-holding pair — is exactly the "one of us got
     // crossed over" failure. A group larger than one wire batch simply waits.
     if (players.length > MAX_MOVE_GROUP) continue
-    const destinations = mergeTargets(source.roomId, levelId, targets, sourceActivity, options, source, sparse, players.length)
+    const destinations = mergeTargets(
+      source.roomId,
+      levelId,
+      targets,
+      sourceActivity,
+      options,
+      source,
+      sparse || !pressureOk,
+      players.length,
+    )
     if (destinations.length === 0) continue
 
     let chosen: { target: TargetRoom; movable: ReadonlyArray<PlannablePlayer>; gain: number } | undefined
@@ -436,17 +512,18 @@ export const planMerge = (
       const gain = packingGain + staleGain + cohesionGain - sizeCost - splitCost
       if (gain > (chosen?.gain ?? options.minimumGain)) chosen = { target, movable, gain }
     }
-    if (chosen === undefined && sparse && players.length > 0) {
-      // Sparse-room consolidation fallback: the gain formula can be too
-      // conservative for idle/quiet rooms, but two same-level sparse rooms
-      // should still merge. Pick a same-level room with at least as many
-      // occupants (for equal occupancy, the lexicographically smaller room id,
-      // so both directions cannot plan at the same time).
+    if (chosen === undefined && (sparse || !pressureOk) && players.length > 0) {
+      // Consolidation fallback: the gain formula can be too conservative for
+      // quiet or freshly populated rooms, but two same-level rooms whose
+      // combined occupancy fits capacity should merge. Pick a same-level room
+      // with at least as many occupants (for equal occupancy, the
+      // lexicographically smaller room id, so both directions cannot plan at
+      // the same time).
       const consolidation = destinations.find((target) => {
         const free = effectiveFreeSlots(target)
         if (free < players.length) return false
         if (target.room.occupancy < source.occupancy) return false
-        if (target.room.occupancy === source.occupancy && target.room.roomId >= source.roomId) return false
+        if (target.room.occupancy === source.occupancy && target.room.roomId <= source.roomId) return false
         if (bondedPeerOutside(players.map((player) => player.playerId), source.physical) !== undefined) return false
         return true
       })
@@ -502,16 +579,27 @@ const mergeTargets = (
     // lets the planner move on and look for another same-level room that can.
     if (effectiveFreeSlots(target) < groupSize) return false
     if (hasProtectedLevel(target.room, options.protectedLevels)) return false
+    // Never move a room into a smaller room; the fuller room keeps its
+    // occupants and the smaller one merges into it.
+    if (target.room.occupancy < source.occupancy) return false
+    // Equal-sized rooms merge only in one deterministic direction, so both
+    // rooms never plan to move into each other in the same cycle.
+    if (
+      target.room.occupancy === source.occupancy &&
+      target.room.roomId < sourceRoomId
+    ) {
+      return false
+    }
     // Sparse rooms consolidate with any same-level room, even if the target
     // is currently quieter (its players may simply not have fresh states).
     if (!relaxActivity && target.activity.activity <= sourceActivity.activity + 0.05) return false
+    // Never merge into an empty room: moving players from one (nearly) empty
+    // room to another is pure churn and starts a new room that is likely to
+    // become mixed when somebody else joins. Isolation may still use an empty
+    // room as a fallback, because a mixed room must be split.
     const levels = levelsIn(target.room)
-    if (levels.size === 0) {
-      // An empty target is only acceptable if it is genuinely empty (no
-      // occupants waiting for levels, no unknown occupants).
-      return target.room.occupancy === 0 && target.room.physical.length === 0
-    }
-    return levels.size === 1 && levels.has(levelId)
+    if (levels.size === 0) return false
+    return target.room.physical.every((player) => player.levelId === levelId)
   })
   return usable.sort((left, right) => {
     if (right.activity.activity !== left.activity.activity) {

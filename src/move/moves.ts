@@ -130,6 +130,8 @@ export interface MovesShape {
   readonly list: () => Effect.Effect<ReadonlyArray<MoveTransaction>>
   /** Fail moves whose deadline passed and release their capacity. */
   readonly sweep: (now: number) => Effect.Effect<number>
+  /** Re-evaluate active transactions against the latest room mirror. */
+  readonly reconcile?: () => Effect.Effect<void>
 }
 
 export class Moves extends Context.Service<Moves, MovesShape>()('qwd/Moves') {}
@@ -203,14 +205,29 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
     /**
      * Resolve a move to its terminal state if every participant has arrived and
      * left, and release its capacity exactly once.
+     *
+     * Arrival is proven either by the target node's `move.completed` event or by
+     * the manager's own mirror showing the player in the target room. A source
+     * `move.result` accepted=true only acknowledges the source hand-off; it is
+     * not evidence of arrival and must never complete a transaction by itself.
      */
     const settle = (transaction: MoveTransaction): Effect.Effect<MoveTransaction> =>
       Effect.gen(function* () {
         if (transaction.status !== 'committed') return transaction
         const remaining = transaction.playerIds.filter((id) => !transaction.failed.includes(id))
-        const resolved = remaining.every(
-          (id) => transaction.arrived.includes(id) && transaction.left.includes(id),
-        )
+        let resolved = true
+        for (const id of remaining) {
+          if (!transaction.left.includes(id)) {
+            resolved = false
+            break
+          }
+          if (transaction.arrived.includes(id)) continue
+          const location = yield* rooms.location(id)
+          if (location === undefined || location.roomId !== transaction.targetRoomId) {
+            resolved = false
+            break
+          }
+        }
         if (!resolved) return transaction
         const final: MoveStatus = remaining.length === 0 ? 'failed' : 'completed'
         const previousStatus: MoveStatus = (transaction as MoveTransaction).status
@@ -649,12 +666,9 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         const current = (yield* Ref.get(transactions)).get(input.moveId)
         if (current === undefined || !isActive(current)) return
         if (input.accepted) {
-          const next = yield* update(input.moveId, (value) => {
-            if (!isActive(value)) return value
-            const arrived = new Set([...value.arrived, ...input.movedPlayerIds])
-            return moved(value, { arrived: [...arrived] })
-          })
-          if (next !== undefined) yield* settle(next)
+          // Source accepted / acknowledged the hand-off. This is NOT target
+          // admission: only the target's `move.completed` event (or the target
+          // mirror showing the player) may mark a participant as arrived.
           return
         }
         const next = yield* update(input.moveId, (value) => {
@@ -775,6 +789,16 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         return { moves }
       })
 
+    const reconcile: NonNullable<MovesShape['reconcile']> = () =>
+      Effect.gen(function* () {
+        const all = yield* Ref.get(transactions)
+        for (const transaction of all.values()) {
+          if (!isActive(transaction)) continue
+          const next = yield* settle(transaction)
+          if (next.status === 'completed') preparedHolds.delete(next.moveId)
+        }
+      })
+
     return {
       execute,
       executeManual,
@@ -785,6 +809,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
       active,
       list,
       sweep,
+      reconcile,
     } satisfies MovesShape
   })
 

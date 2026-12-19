@@ -90,10 +90,11 @@ const RESYNC_BACKOFF_MS = 1_000
  * and rejects a reused id whose content differs (e.g. a later resync for a
  * different room, or a later ping with a new timestamp).
  */
-let uncorrelatedSequence = Number.MAX_SAFE_INTEGER - 1_000_000
+const UNCORRELATED_ID_BASE = Number.MAX_SAFE_INTEGER - 1_000_000
+let uncorrelatedSequence = UNCORRELATED_ID_BASE
 const nextUncorrelatedId = (): number => {
   uncorrelatedSequence = uncorrelatedSequence >= Number.MAX_SAFE_INTEGER
-    ? Number.MAX_SAFE_INTEGER - 1_000_000
+    ? UNCORRELATED_ID_BASE
     : uncorrelatedSequence + 1
   return uncorrelatedSequence
 }
@@ -357,7 +358,10 @@ export const makeRuntime = (deps: RuntimeDeps) =>
         const frame: NodeFrame = parsed.frame
         if (frame._tag === 'ack') {
           const matched = yield* deps.pending.resolve(frame, session.nodeId)
-          if (!matched) {
+          // Acks for manager-initiated uncorrelated commands (room.resync,
+          // room.id_conflict, pings) are expected and were never tracked as
+          // pending; recording them as unmatched would only spam the log.
+          if (!matched && frame.id < UNCORRELATED_ID_BASE) {
             yield* deps.debugLog.record({
               category: 'node',
               event: 'node.ack_unmatched',
@@ -442,6 +446,26 @@ export const makeRuntime = (deps: RuntimeDeps) =>
               yield* deps.moves.noteDeparted({ roomId: frame.roomId, playerId })
             }
           }
+          for (const player of frame.upsert) {
+            if (player.status === 'MOVING') {
+              // A MOVING status means the node handed this player over to the
+              // migration flow; it has left this room's active roster even if
+              // the source ENet session has not disconnected yet.
+              yield* deps.moves.noteDeparted({ roomId: frame.roomId, playerId: player.playerId })
+            }
+          }
+        }
+        if (frame._tag === 'snapshot') {
+          for (const player of frame.state.players) {
+            if (player.status === 'MOVING') {
+              yield* deps.moves.noteDeparted({ roomId: frame.state.roomId, playerId: player.playerId })
+            }
+          }
+        }
+        if (frame._tag === 'delta' || frame._tag === 'snapshot') {
+          // Target arrivals and source departures can land in either order;
+          // re-check active transactions after the mirror has been updated.
+          yield* (deps.moves.reconcile?.() ?? Effect.void)
         }
       })
 

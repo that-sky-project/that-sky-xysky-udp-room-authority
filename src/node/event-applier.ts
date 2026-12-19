@@ -149,6 +149,7 @@ export const makeEventApplier = (deps: EventDeps) =>
           readonly lvSeq?: number | undefined
           readonly levelId?: number | undefined
           readonly isHost?: boolean | undefined
+          readonly status?: 'ACTIVE' | 'MOVING' | undefined
         }
       >,
       occupancy: { readonly physicalPlayers: number; readonly reservedSlots?: number | undefined },
@@ -169,6 +170,7 @@ export const makeEventApplier = (deps: EventDeps) =>
               ? {}
               : { level: observation.levelId }),
             ...(observation.isHost === undefined ? {} : { isHost: observation.isHost }),
+            ...(observation.status === undefined ? {} : { status: observation.status }),
           })
           const held = yield* holds.get(observation.playerId, Date.now())
           if (held !== undefined && held.roomId === roomId) {

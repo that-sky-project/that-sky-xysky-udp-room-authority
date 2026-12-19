@@ -355,14 +355,25 @@ export const makeTelemetryStore = () =>
             })
           }
           const known = next.get(observation.playerId) ?? matchingIdentities(candidates, observation)
-          const verdict = compareObservation(known, observation)
-          if (!verdict.accepted) {
-            return {
-              reason: verdict.reason ?? 'session_mismatch',
-              seq: input.seq,
-              playerId: observation.playerId,
-              detail: { known: known ?? null },
-            } as const
+          const sessionChanged =
+            next.get(observation.playerId) !== undefined &&
+            next.get(observation.playerId)?.sessionId !== undefined &&
+            observation.sessionId !== undefined &&
+            next.get(observation.playerId)?.sessionId !== observation.sessionId
+          // A delta upsert that carries a new session is a reconnect, exactly
+          // like a snapshot replacing the roster. Its generation starts over
+          // (lvSeq 1), so the old session's generation must not reject it and
+          // force a full resync on every reconnect.
+          if (!sessionChanged) {
+            const verdict = compareObservation(known, observation)
+            if (!verdict.accepted) {
+              return {
+                reason: verdict.reason ?? 'session_mismatch',
+                seq: input.seq,
+                playerId: observation.playerId,
+                detail: { known: known ?? null },
+              } as const
+            }
           }
           next.set(observation.playerId, observation)
         }

@@ -576,3 +576,44 @@ describe('node liveness guards', () => {
     expect(harness.executed).toEqual([])
   })
 })
+
+describe('rejected plan backoff', () => {
+  it('backs off a repeatedly rejected plan instead of retrying every cycle', async () => {
+    const executed: ExecuteMoveInput[] = []
+    const deps = await Effect.runPromise(
+      Effect.gen(function* () {
+        const rooms = yield* makeRoomStore({ maxRooms: 100, staleRoomMs: 600_000 })
+        const telemetry = yield* makeTelemetryStore()
+        const debugLog = yield* makeDebugLog(200)
+        const moves: MovesShape = {
+          execute: (input) =>
+            Effect.gen(function* () {
+              executed.push(input)
+              return yield* new CommandError({ message: 'bonded peer not included in move', code: ResultCode.CONFLICT })
+            }),
+          active: () => Effect.succeed([]),
+          executeManual: () => Effect.succeed({ moves: [] }),
+          noteMoveResult: () => Effect.void,
+          noteCompleted: () => Effect.void,
+          noteDeparted: () => Effect.void,
+          get: () => Effect.succeed(undefined),
+          list: () => Effect.succeed([]),
+          sweep: () => Effect.succeed(0),
+        }
+        const scheduler = yield* makeMoveScheduler(OPTIONS, { rooms, telemetry, moves, debugLog })
+        const seedHarness = { rooms, telemetry, debugLog, executed: [], run: async () => 0, stability: async () => [] }
+        yield* seedRoom(seedHarness, 'r1', 'n1', [
+          { playerId: 'p1', level: 1 },
+          { playerId: 'p2', level: 2 },
+        ])
+        yield* seedRoom(seedHarness, 'r2', 'n2', [])
+        return { scheduler }
+      }),
+    )
+    const now = Date.now() + 1_000
+    expect(await Effect.runPromise(deps.scheduler.runCycle(now))).toBe(1)
+    // Immediately afterwards the same rejected plan is inside its backoff.
+    expect(await Effect.runPromise(deps.scheduler.runCycle(now + 1_000))).toBe(0)
+    expect(executed).toHaveLength(1)
+  })
+})

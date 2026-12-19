@@ -84,6 +84,8 @@ export interface PlayerWrite {
   readonly lvSeq?: number | undefined
   readonly level?: number | undefined
   readonly isHost?: boolean | undefined
+  /** Observation status reported by the node, when known. */
+  readonly status?: 'ACTIVE' | 'MOVING' | undefined
 }
 
 export interface RoomStoreShape {
@@ -337,8 +339,26 @@ export const makeRoomStore = (options: RoomStoreOptions) =>
     const putPlayer: RoomStoreShape['putPlayer'] = (write) =>
       Ref.modify(ref, (state: StoreState): readonly [boolean, StoreState] => {
         const previous = state.locations.get(write.playerId)
-        const verdict = compareObservation(previous, write)
-        if (!verdict.accepted) return [false, state]
+        if (previous !== undefined) {
+          const sameRoom = previous.roomId === write.roomId
+          if (sameRoom) {
+            const sameSession =
+              previous.sessionId === undefined ||
+              write.sessionId === undefined ||
+              previous.sessionId === write.sessionId
+            if (sameSession) {
+              const verdict = compareObservation(previous, write)
+              if (!verdict.accepted) return [false, state]
+            }
+            // A different session in the same room is a reconnect: its new
+            // generation starts at lvSeq 1 and must not be rejected as stale.
+          } else if (write.status === 'MOVING' && previous.leavingAt === undefined) {
+            // The old room keeps reporting a MOVING player after the target
+            // already recorded the arrival. Never drag the player back to the
+            // room they are leaving just because that room's telemetry lags.
+            return [false, state]
+          }
+        }
         const sameRoom = previous?.roomId === write.roomId
         const next: PlayerLocation = {
           playerId: write.playerId,

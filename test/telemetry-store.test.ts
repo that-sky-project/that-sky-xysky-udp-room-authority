@@ -335,6 +335,19 @@ describe('rejected frames change nothing', () => {
     if (reconnected.accepted) expect(reconnected.state.roster.get('p1')?.sessionId).toBe('s2')
   })
 
+  it('accepts a reconnect carried by a delta without forcing a resync', async () => {
+    const h = await setup()
+    await h.snapshot({ seq: 1, players: [player({ lvSeq: 5 })], occupancy: occupancyOf({ physicalPlayers: 1, activePlayers: 1 }) })
+    const result = await h.delta({
+      upsert: [player({ sessionId: 's2', lvSeq: 1 })],
+      baseSeq: 1,
+      seq: 2,
+      occupancy: occupancyOf({ physicalPlayers: 1, activePlayers: 1, version: 2 }),
+    })
+    expect(result.accepted).toBe(true)
+    if (result.accepted) expect(result.state.roster.get('p1')?.sessionId).toBe('s2')
+  })
+
   it('rejects a duplicated player inside one frame', async () => {
     const h = await setup()
     const result = await h.snapshot({
