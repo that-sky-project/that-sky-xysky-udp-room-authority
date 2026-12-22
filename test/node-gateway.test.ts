@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Effect } from 'effect'
 import { makeNodeRegistry, type NodeRegistryShape } from '../src/node/node-registry.js'
 import { makeNodeWriters } from '../src/node/node-commands.js'
@@ -10,6 +10,7 @@ import {
   parseProtocolVersion,
   type NodeGatewayHandlers,
   type NodeGatewayShape,
+  type NodeSession,
 } from '../src/node/node-gateway.js'
 
 const TOKEN = 'node-token'
@@ -22,7 +23,8 @@ interface Harness {
     url: string
     authorization?: string
     handlers?: Partial<NodeGatewayHandlers>
-  }) => Promise<{ nodeId: string; connectedAt: number }>
+    onSuperseded?: () => void
+  }) => Promise<NodeSession>
   readonly authorize: (input: {
     url: string
     authorization?: string
@@ -93,9 +95,10 @@ const build = async (token = TOKEN): Promise<Harness> => {
           session: decision.session,
           writer: { write: () => Effect.void, bufferedBytes: () => 0 },
           handlers: { ...handlers, ...input.handlers },
+          ...(input.onSuperseded === undefined ? {} : { onSuperseded: input.onSuperseded }),
         }),
       )
-      return { nodeId: decision.session.nodeId, connectedAt: decision.session.connectedAt }
+      return decision.session
     },
   }
 }
@@ -189,12 +192,23 @@ describe('session lifecycle', () => {
     expect(health?.connected).toBe(true)
   })
 
-  it('reuses the id when a node reconnects', async () => {
+  it('hands off the same id even when both upgrades occur in one millisecond', async () => {
     const harness = await build()
-    const first = await harness.connect({ url: 'ws://manager.local/?node=alpha' })
-    const second = await harness.connect({ url: 'ws://manager.local/?node=alpha' })
-    expect(second.nodeId).toBe('alpha')
-    expect(second.connectedAt).toBeGreaterThanOrEqual(first.connectedAt)
+    const now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const retired = vi.fn()
+    try {
+      const first = await harness.connect({ url: 'ws://manager.local/?node=alpha', onSuperseded: retired })
+      const second = await harness.connect({ url: 'ws://manager.local/?node=alpha' })
+      expect(second.connectedAt).toBeGreaterThan(first.connectedAt)
+      expect(retired).toHaveBeenCalledTimes(1)
+      expect(harness.gateway.isCurrent(first)).toBe(false)
+      expect(await Effect.runPromise(harness.gateway.close(first, 'late close'))).toBe(false)
+      expect(await Effect.runPromise(harness.registry.node('alpha'))).toMatchObject({ connectedAt: second.connectedAt })
+      expect(harness.gateway.isCurrent(second)).toBe(true)
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it('keeps one active session per node id', async () => {
@@ -208,14 +222,15 @@ describe('session lifecycle', () => {
 
   it('unregisters a node on close', async () => {
     const harness = await build()
-    await harness.connect({ url: 'ws://manager.local/?node=alpha' })
-    await Effect.runPromise(harness.gateway.close('alpha', 'socket closed'))
+    const session = await harness.connect({ url: 'ws://manager.local/?node=alpha' })
+    expect(await Effect.runPromise(harness.gateway.close(session, 'socket closed'))).toBe(true)
     expect(await Effect.runPromise(harness.registry.node('alpha'))).toBeUndefined()
   })
 
   it('ignores a close for an unknown node', async () => {
     const harness = await build()
-    await Effect.runPromise(harness.gateway.close('ghost', 'socket closed'))
+    const ghost = { nodeId: 'ghost', connectedAt: 1, remoteAddress: '127.0.0.1', protocolVersion: 2 }
+    expect(await Effect.runPromise(harness.gateway.close(ghost, 'socket closed'))).toBe(false)
     expect(await Effect.runPromise(harness.gateway.sessions())).toHaveLength(0)
   })
 

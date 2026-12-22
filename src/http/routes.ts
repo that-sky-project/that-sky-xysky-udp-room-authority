@@ -362,6 +362,7 @@ export const createHttpApp = (deps: HttpDeps): Hono => {
       }
       detail.push({
         nodeId: node.nodeId,
+        connectedAt: node.connectedAt,
         connected: node.connected,
         draining: node.draining,
         load: node.load,

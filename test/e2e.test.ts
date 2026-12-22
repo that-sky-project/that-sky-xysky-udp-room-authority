@@ -47,10 +47,10 @@ interface Wiring {
   readonly wsUrl: string
 }
 
-const start = async (protectedLevels: ReadonlySet<number> = new Set()): Promise<Wiring> =>
+const start = async (protectedLevels: ReadonlySet<number> = new Set(), graceMs = baseConfig.nodes.graceMs): Promise<Wiring> =>
   Effect.runPromise(
     Effect.gen(function* () {
-      const config = { ...baseConfig, http: { ...baseConfig.http, port: 0 } }
+      const config = { ...baseConfig, http: { ...baseConfig.http, port: 0 }, nodes: { ...baseConfig.nodes, graceMs } }
       const debugLog = yield* makeDebugLog(500)
       const metrics = yield* makeMetrics()
       const rooms = yield* makeRoomStore({ maxRooms: 100, staleRoomMs: 600_000 })
@@ -229,6 +229,47 @@ it('isolates a protected entrant from telemetry without a scheduler tick or sett
   } finally {
     source.close()
     target.close()
+    await Effect.runPromise(wiring.runtime.stop)
+  }
+})
+
+it('keeps replacement telemetry and room ownership after the old socket closes', async () => {
+  const wiring = await start(new Set(), 75)
+  const nodeId = 'reconnecting-node'
+  const first = await connectNode(wiring, nodeId)
+  let second: WebSocket | undefined
+  try {
+    const roomId = 'reconnect-room'
+    const original = { playerId: 'original-player', sessionId: 'one', lvSeq: 1, status: 'ACTIVE', levelId: 42 }
+    const replacement = { ...original, playerId: 'replacement-player', sessionId: 'two' }
+    first.send(hello(roomId, '127.0.0.1', 7711))
+    first.send(snapshot(roomId, '127.0.0.1', 7711, 10, [original]))
+    await expect.poll(async () => (await get(wiring, '/players/original-player/room')).status).toBe(200)
+
+    second = await connectNode(wiring, nodeId)
+    await expect.poll(async () => (await (await get(wiring, '/debug/logs?category=node')).text()).includes('node.superseded'))
+      .toBe(true)
+    await expect.poll(() => first.readyState).toBe(WebSocket.CLOSED)
+    const current = second
+    current.on('message', (data) => {
+      const frame = JSON.parse(data.toString()) as { _tag: string; id: number; op?: { _tag: string } }
+      if (frame._tag !== 'command' || frame.op?._tag !== 'room.reserve') return
+      current.send(JSON.stringify({ _tag: 'ack', v: 2, id: frame.id, code: ResultCode.OK,
+        data: { expiresAt: Date.now() + 20_000 } }))
+    })
+    current.send(hello(roomId, '127.0.0.1', 7711))
+    current.send(snapshot(roomId, '127.0.0.1', 7711, 1, [replacement]))
+    await expect.poll(async () => (await get(wiring, '/players/replacement-player/room')).status).toBe(200)
+    const cluster = await (await get(wiring, '/debug/cluster')).json()
+    expect(cluster).toMatchObject({ data: { nodes: [expect.objectContaining({ nodeId, connected: true })] } })
+    const assignment = await post(wiring, '/allocate', { playerId: 'new-player', level: 42 })
+    expect(await assignment.json()).toMatchObject({ code: ResultCode.OK, data: { roomId, nodeId } })
+    current.close()
+    await expect.poll(async () => (await (await get(wiring, '/debug/cluster?summary=1')).json()) as unknown)
+      .toMatchObject({ data: { summary: { totalRooms: 0 } } })
+  } finally {
+    first.terminate()
+    second?.terminate()
     await Effect.runPromise(wiring.runtime.stop)
   }
 })

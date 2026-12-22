@@ -4,6 +4,7 @@ import {
   CommandError,
   PendingCommands,
   type Ack,
+  type NodeConnection,
   type PendingCommandsShape,
 } from './pending-commands.js'
 import { NodeRegistry, type NodeRegistryShape } from './node-registry.js'
@@ -22,24 +23,28 @@ export interface NodeWriter {
   readonly bufferedBytes: () => number
 }
 
+interface BoundWriter extends NodeConnection {
+  readonly writer: NodeWriter
+}
+
 export interface NodeWritersShape {
-  readonly install: (nodeId: string, writer: NodeWriter) => Effect.Effect<void>
-  readonly remove: (nodeId: string) => Effect.Effect<void>
-  readonly get: (nodeId: string) => Effect.Effect<NodeWriter | undefined>
+  readonly install: (connection: NodeConnection, writer: NodeWriter) => Effect.Effect<void>
+  readonly remove: (connection: NodeConnection) => Effect.Effect<void>
+  readonly get: (nodeId: string) => Effect.Effect<BoundWriter | undefined>
 }
 
 export class NodeWriters extends Context.Service<NodeWriters, NodeWritersShape>()('qwd/NodeWriters') {}
 
 export const makeNodeWriters = () =>
   Effect.gen(function* () {
-    const writers = yield* Effect.sync(() => new Map<string, NodeWriter>())
-    const install: NodeWritersShape['install'] = (nodeId, writer) =>
+    const writers = yield* Effect.sync(() => new Map<string, BoundWriter>())
+    const install: NodeWritersShape['install'] = ({ nodeId, connectedAt }, writer) =>
       Effect.sync(() => {
-        writers.set(nodeId, writer)
+        writers.set(nodeId, { nodeId, connectedAt, writer })
       })
-    const remove: NodeWritersShape['remove'] = (nodeId) =>
+    const remove: NodeWritersShape['remove'] = ({ nodeId, connectedAt }) =>
       Effect.sync(() => {
-        writers.delete(nodeId)
+        if (writers.get(nodeId)?.connectedAt === connectedAt) writers.delete(nodeId)
       })
     const get: NodeWritersShape['get'] = (nodeId) => Effect.sync(() => writers.get(nodeId))
     return { install, remove, get } satisfies NodeWritersShape
@@ -87,40 +92,33 @@ export const makeNodeCommands = (deps: NodeCommandsDeps) =>
 
     const send: NodeCommandsShape['send'] = (input) =>
       Effect.gen(function* () {
-        yield* nodes.requireCommand(input.nodeId, Date.now())
-        const writer = yield* writers.get(input.nodeId)
-        if (writer === undefined) {
+        const bound = yield* writers.get(input.nodeId)
+        if (bound === undefined) {
           return yield* new CommandError({
             message: `node ${input.nodeId} has no open socket`,
             code: ResultCode.NODE_UNAVAILABLE,
             nodeId: input.nodeId,
           })
         }
-
-        const ack = yield* pending.send({
-          nodeId: input.nodeId,
-          command: input.command,
-          payload: input.payload,
-          send: (frame) =>
-            Effect.gen(function* () {
-              yield* nodes.noteBackpressure(input.nodeId, writer.bufferedBytes())
-              yield* writer.write(encodeFrame(frame))
-              yield* nodes.noteBackpressure(input.nodeId, writer.bufferedBytes())
-            }),
-        })
-
-        // Every completed round trip is evidence the node is healthy, including
-        // a negative ack: the node answered, so its circuit should close.
-        yield* nodes.noteSuccess(input.nodeId)
-        return ack
-      }).pipe(
-        Effect.catch((error: CommandError) =>
-          Effect.gen(function* () {
-            yield* nodes.noteFailure(input.nodeId, Date.now())
-            return yield* error
-          }),
-        ),
-      )
+        const { nodeId, connectedAt, writer } = bound
+        return yield* Effect.gen(function* () {
+          yield* nodes.requireCommand(nodeId, Date.now(), connectedAt)
+          const ack = yield* pending.send({
+            nodeId,
+            connectedAt,
+            command: input.command,
+            payload: input.payload,
+            send: (frame) =>
+              Effect.gen(function* () {
+                yield* nodes.noteBackpressure(nodeId, writer.bufferedBytes(), connectedAt)
+                yield* writer.write(encodeFrame(frame))
+                yield* nodes.noteBackpressure(nodeId, writer.bufferedBytes(), connectedAt)
+              }),
+          })
+          yield* nodes.noteSuccess(nodeId, connectedAt)
+          return ack
+        }).pipe(Effect.catch((error) => Effect.andThen(nodes.noteFailure(nodeId, Date.now(), connectedAt), error)))
+      })
 
     const sendOk: NodeCommandsShape['sendOk'] = (input) =>
       Effect.gen(function* () {

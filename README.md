@@ -105,7 +105,12 @@ roster, which can lag the physical count. These fields do not describe the room
 at completion and are not backfilled into old entries.
 
 `move.failed` identifies the failing stage and command code. A source identity
-mismatch may include `participantChange`, without session identifiers. After
+mismatch may include `participantChange`, without session identifiers. A source
+hard-bond rejection includes `bondConflict`: the planned level/generation for
+both peers, source-observed levels/generations and affinity byte at commit, and
+the manager mirror's room/level/generation at rejection. Comparing all three
+views distinguishes a level change during the plan from a stale mirror or a
+node version mismatch; session IDs and client addresses are omitted. After
 commit, `move.source_rejected` records the source result's `phase` and `reason`;
 `move.expired` instead records the deadline stage and known arrival/departure
 progress. A target admission reported for an already-failed move is logged as
@@ -139,7 +144,10 @@ protocol version is refused before a socket exists.
 
 `node` must match `[A-Za-z0-9._-]{1,128}`; when absent the manager generates
 `connection-<n>`; a malformed value is refused rather than repaired. Reconnecting
-with the same id keeps the node's rooms during the grace window.
+with the same id keeps the node's rooms during the grace window. The new socket
+replaces and closes the old one; acknowledgements and disconnect cleanup are
+scoped to the socket's generation. `/debug/cluster` exposes that generation as
+`connectedAt`, which also appears in the connection lifecycle logs.
 
 The control plane is a **node-pushed room mirror**: the node owns the truth about
 its room and publishes one ordered stream, and the manager replicates it.

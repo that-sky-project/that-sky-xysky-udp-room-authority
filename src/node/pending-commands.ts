@@ -16,7 +16,7 @@ import {
  * complete a different command. Three rules keep that honest:
  *
  *   - ids are allocated from one sequence and never reused while live
- *   - an ack is accepted only from the node the command was addressed to
+ *   - an ack is accepted only from the connection that received the command
  *   - a command completes exactly once: ack, timeout and cancellation race, and
  *     the first to arrive wins while the others become no-ops
  *
@@ -42,9 +42,13 @@ export interface Ack {
   readonly data?: Readonly<Record<string, unknown>> | undefined
 }
 
-interface PendingEntry {
-  readonly id: number
+export interface NodeConnection {
   readonly nodeId: string
+  readonly connectedAt: number
+}
+
+interface PendingEntry extends NodeConnection {
+  readonly id: number
   readonly command: string
   readonly deferred: Deferred.Deferred<Ack, CommandError>
   readonly startedAt: number
@@ -64,21 +68,15 @@ export interface PendingCommandsShape {
    * to write it to the node's transport. It may complete before or after the
    * ack arrives.
    */
-  readonly send: (input: {
-    readonly nodeId: string
+  readonly send: (input: NodeConnection & {
     readonly command: ManagerCommandTag
     readonly payload: Readonly<Record<string, unknown>>
     readonly send: (frame: CommandFrame) => Effect.Effect<void, CommandError>
   }) => Effect.Effect<Ack, CommandError>
-  /** Resolve a command from an inbound ack. Returns false when nothing matched. */
-  readonly resolve: (ack: Ack, fromNodeId: string) => Effect.Effect<boolean>
-  /**
-   * Fail every outstanding command addressed to one node.
-   *
-   * Called when that node's socket drops: the peer can no longer answer, so a
-   * waiter should fail immediately instead of burning the full timeout.
-   */
-  readonly failNode: (nodeId: string, error: CommandError) => Effect.Effect<number>
+  /** Only the connection that received the command can acknowledge it. */
+  readonly resolve: (ack: Ack, from: NodeConnection) => Effect.Effect<boolean>
+  /** Fail the closed socket's commands without touching a replacement. */
+  readonly failConnection: (connection: NodeConnection, error: CommandError) => Effect.Effect<number>
   /** Fail every outstanding command, used on shutdown. */
   readonly close: (error: CommandError) => Effect.Effect<void>
   readonly size: () => Effect.Effect<number>
@@ -130,6 +128,7 @@ export const makePendingCommands = (options: PendingOptions) =>
         const entry: PendingEntry = {
           id,
           nodeId: input.nodeId,
+          connectedAt: input.connectedAt,
           command: input.command,
           deferred,
           startedAt: Date.now(),
@@ -174,29 +173,25 @@ export const makePendingCommands = (options: PendingOptions) =>
         )
       })
 
-    const resolve: PendingCommandsShape['resolve'] = (ack, fromNodeId) =>
+    const resolve: PendingCommandsShape['resolve'] = (ack, from) =>
       Effect.gen(function* () {
         const outstanding = yield* Ref.get(entries)
         const entry = outstanding.get(ack.id)
-        if (entry === undefined) return false
-        // An ack is only meaningful from the node the command went to.
-        if (entry.nodeId !== fromNodeId) return false
-        const completed = yield* Deferred.succeed(entry.deferred, ack)
-        return completed
+        if (entry === undefined || entry.nodeId !== from.nodeId || entry.connectedAt !== from.connectedAt) return false
+        return yield* Deferred.succeed(entry.deferred, ack)
       })
 
-    const failNode: PendingCommandsShape['failNode'] = (nodeId, error) =>
+    const failConnection: PendingCommandsShape['failConnection'] = (connection, error) =>
       Effect.gen(function* () {
-        const outstanding = yield* Ref.get(entries)
-        const doomed: PendingEntry[] = []
-        for (const entry of outstanding.values()) {
-          if (entry.nodeId === nodeId) doomed.push(entry)
-        }
-        if (doomed.length === 0) return 0
-        yield* Ref.update(entries, (value) => {
+        const doomed = yield* Ref.modify(entries, (value) => {
           const next = new Map(value)
-          for (const entry of doomed) next.delete(entry.id)
-          return next
+          const failed: PendingEntry[] = []
+          for (const entry of value.values()) {
+            if (entry.nodeId !== connection.nodeId || entry.connectedAt !== connection.connectedAt) continue
+            failed.push(entry)
+            next.delete(entry.id)
+          }
+          return [failed, failed.length > 0 ? next : value] as const
         })
         yield* Effect.forEach(
           doomed,
@@ -220,7 +215,7 @@ export const makePendingCommands = (options: PendingOptions) =>
 
     const size: PendingCommandsShape['size'] = () => Effect.map(Ref.get(entries), (value) => value.size)
 
-    return { send, resolve, failNode, close, size } satisfies PendingCommandsShape
+    return { send, resolve, failConnection, close, size } satisfies PendingCommandsShape
   })
 
 export const pendingCommandsLayer = (options: PendingOptions) =>

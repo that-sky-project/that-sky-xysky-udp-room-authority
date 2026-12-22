@@ -82,9 +82,8 @@ export const makeEventApplier = (deps: EventDeps) =>
     const liveConnection = (context: EventContext) =>
       Effect.gen(function* () {
         const health = yield* nodes.node(context.nodeId)
-        if (health === undefined || health.connectedAt !== context.connectedAt) {
-          return ignored('frame from a superseded connection')
-        }
+        if (health === undefined) return ignored('frame from an unregistered connection')
+        if (health.connectedAt !== context.connectedAt) return ignored('frame from a superseded connection')
         return undefined
       })
 

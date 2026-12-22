@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Ref } from 'effect'
 import { MAX_MOVE_GROUP, ROOM_CAPACITY, ResultCode, type NotifyFrame, type ResolvedUdpEndpoint } from '@that-sky/qwd-protocol'
-import type { RoomSnapshot } from '../domain/room.js'
+import type { PlayerLocation, RoomSnapshot } from '../domain/room.js'
 import type { AllocationHoldsShape } from '../allocation/holds.js'
 import { NodeCommands, type NodeCommandsShape } from '../node/node-commands.js'
 import { CommandError } from '../node/pending-commands.js'
@@ -35,6 +35,24 @@ import type { MovePlan } from './planner.js'
 export type MoveStatus = 'prepared' | 'committed' | 'completed' | 'failed' | 'cancelled'
 
 type MoveResult = Extract<NotifyFrame['event'], { _tag: 'move.result' }>
+interface BondConflictEvidence {
+  readonly playerId: string
+  readonly bondedPeerId: string
+  readonly sourceAtCommit?: {
+    readonly player?: { readonly levelId: number; readonly lvSeq: number } | undefined
+    readonly peer?: { readonly levelId: number; readonly lvSeq: number } | undefined
+    readonly roomVersion?: number | undefined
+    readonly affinityByte?: number | undefined
+    readonly affinityAgeMs?: number | undefined
+    readonly observedFrom?: 'player' | 'peer' | undefined
+  } | undefined
+  readonly plannedSource?: ReadonlyArray<{ readonly playerId: string; readonly levelId?: number; readonly lvSeq?: number }>
+  readonly qwdMirrorAtReject?: {
+    readonly player?: { readonly roomId: string; readonly levelId?: number; readonly lvSeq?: number } | undefined
+    readonly peer?: { readonly roomId: string; readonly levelId?: number; readonly lvSeq?: number } | undefined
+  } | undefined
+}
+
 type MoveFailureStage = 'target_prepare' | 'target_revalidate' | 'source_commit'
 
 interface MoveRoomCounts {
@@ -68,7 +86,12 @@ export interface MoveTransaction {
   readonly left: ReadonlyArray<string>
   readonly failed: ReadonlyArray<string>
   readonly roomCountsBefore?: { readonly source: MoveRoomCounts; readonly target: MoveRoomCounts }
-  readonly sourceRejection?: { readonly phase: MoveResult['phase']; readonly reason: string }
+  readonly sourceRejection?: {
+    readonly phase: MoveResult['phase']
+    readonly reason: string
+    readonly bondConflict?: BondConflictEvidence | undefined
+  }
+  readonly sourcePlayersBefore?: ReadonlyArray<{ readonly playerId: string; readonly levelId?: number; readonly lvSeq?: number }>
   readonly expiredAt?: number | undefined
 }
 
@@ -158,6 +181,7 @@ export const moveLogContext = (transaction: MoveTransaction) => ({
   targetRoomId: transaction.targetRoomId,
   groupSize: transaction.playerIds.length,
   levelId: transaction.levelId,
+  sourcePlayersBefore: transaction.sourcePlayersBefore,
   roomCountsBefore: transaction.roomCountsBefore,
   deliveryDeadline: transaction.deliveryDeadline,
 })
@@ -167,6 +191,9 @@ const moveProgress = (transaction: MoveTransaction) => ({
   left: transaction.left,
   failed: transaction.failed,
 })
+
+const bondPeerFromReason = (reason: string | undefined) =>
+  reason?.match(/^bonded peer not included in move\|peer=([A-Za-z0-9._-]{1,128})$/)?.[1]
 
 const participantChange = (data: Readonly<Record<string, unknown>> | undefined) => {
   const expected = data?.['expected']
@@ -187,6 +214,42 @@ const participantChange = (data: Readonly<Record<string, unknown>> | undefined) 
     actualLevelId: to['levelId'],
     expectedLvSeq: from['lvSeq'],
     actualLvSeq: to['lvSeq'],
+  }
+}
+
+const asRecord = (value: unknown): Readonly<Record<string, unknown>> | undefined =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Readonly<Record<string, unknown>> : undefined
+
+const uint = (value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : undefined
+
+const bondLevel = (value: unknown) => {
+  const side = asRecord(value)
+  const levelId = uint(side?.['levelId'], 0xffffffff)
+  const lvSeq = uint(side?.['lvSeq'], 0xff)
+  return levelId === undefined || lvSeq === undefined ? undefined : { levelId, lvSeq }
+}
+
+const readBondConflict = (data: Readonly<Record<string, unknown>> | undefined, moving: ReadonlyArray<string>): BondConflictEvidence | undefined => {
+  const playerId = data?.['playerId']
+  const bondedPeerId = data?.['bondedPeerId']
+  if (typeof playerId !== 'string' || !moving.includes(playerId) || typeof bondedPeerId !== 'string' ||
+    bondedPeerId.length === 0 || bondedPeerId.length > 128 || moving.includes(bondedPeerId)) return undefined
+  const observed = asRecord(data?.['bondObserved'])
+  const direction = observed?.['observedFrom']
+  const at = uint(observed?.['at'])
+  const affinityAt = uint(observed?.['affinityAt'])
+  return {
+    playerId,
+    bondedPeerId,
+    sourceAtCommit: observed === undefined ? undefined : {
+      player: bondLevel(observed['player']),
+      peer: bondLevel(observed['peer']),
+      roomVersion: uint(observed['roomVersion']),
+      affinityByte: uint(observed['affinityByte'], 0xff),
+      affinityAgeMs: at !== undefined && affinityAt !== undefined && at >= affinityAt ? at - affinityAt : undefined,
+      observedFrom: direction === 'player' || direction === 'peer' ? direction : undefined,
+    },
   }
 }
 
@@ -242,24 +305,57 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         return [next, new Map(value).set(moveId, next)]
       })
 
-    const roomCounts = (room: RoomSnapshot): Effect.Effect<MoveRoomCounts> =>
-      Effect.map(rooms.playersIn(room.roomId), (locations) => {
-        const levels = new Map<number, number>()
-        let rosterPlayers = 0
-        let unknownLevelPlayers = 0
-        for (const player of locations) {
-          if (player.leavingAt !== undefined) continue
-          rosterPlayers++
-          if (player.level === undefined) unknownLevelPlayers++
-          else levels.set(player.level, (levels.get(player.level) ?? 0) + 1)
-        }
+    const roomCounts = (room: RoomSnapshot, locations: ReadonlyArray<PlayerLocation>): MoveRoomCounts => {
+      const levels = new Map<number, number>()
+      let rosterPlayers = 0
+      let unknownLevelPlayers = 0
+      for (const player of locations) {
+        if (player.leavingAt !== undefined) continue
+        rosterPlayers++
+        if (player.level === undefined) unknownLevelPlayers++
+        else levels.set(player.level, (levels.get(player.level) ?? 0) + 1)
+      }
+      return {
+        physicalPlayers: room.physicalPlayers,
+        reservedSlots: room.reservedSlots,
+        rosterPlayers,
+        playersByLevel: [...levels].sort(([a], [b]) => a - b).map(([levelId, players]) => ({ levelId, players })),
+        unknownLevelPlayers,
+      }
+    }
+
+    const sourceStateAtReject = (
+      transaction: MoveTransaction,
+      playerId: string,
+      bondedPeerId: string,
+      sourceAtCommit?: BondConflictEvidence['sourceAtCommit'],
+    ): Effect.Effect<BondConflictEvidence> =>
+      Effect.gen(function* () {
+        const player = yield* rooms.location(playerId)
+        const peer = yield* rooms.location(bondedPeerId)
+        const plannedSource = transaction.sourcePlayersBefore?.filter(({ playerId: id }) => id === playerId || id === bondedPeerId)
+        const location = (value: PlayerLocation | undefined) => value === undefined ? undefined : ({
+          roomId: value.roomId,
+          ...(value.level === undefined ? {} : { levelId: value.level }),
+          ...(value.lvSeq === undefined ? {} : { lvSeq: value.lvSeq }),
+        })
         return {
-          physicalPlayers: room.physicalPlayers,
-          reservedSlots: room.reservedSlots,
-          rosterPlayers,
-          playersByLevel: [...levels].sort(([a], [b]) => a - b).map(([levelId, players]) => ({ levelId, players })),
-          unknownLevelPlayers,
+          playerId,
+          bondedPeerId,
+          ...(sourceAtCommit === undefined ? {} : { sourceAtCommit }),
+          ...(plannedSource === undefined ? {} : { plannedSource }),
+          qwdMirrorAtReject: { player: location(player), peer: location(peer) },
         }
+      })
+
+    const sourceStateFromAck = (
+      transaction: MoveTransaction,
+      data: Readonly<Record<string, unknown>> | undefined,
+    ): Effect.Effect<BondConflictEvidence | undefined> =>
+      Effect.gen(function* () {
+        const conflict = readBondConflict(data, transaction.playerIds)
+        if (conflict === undefined) return undefined
+        return yield* sourceStateAtReject(transaction, conflict.playerId, conflict.bondedPeerId, conflict.sourceAtCommit)
       })
 
     const record = (
@@ -448,6 +544,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         const protectedRejection = yield* checkProtectedPolicy(input, participants, target, 0)
         if (protectedRejection !== undefined) return yield* protectedRejection
 
+        const sourceRoster = yield* rooms.playersIn(source.roomId)
         const now = Date.now()
         const transaction: MoveTransaction = {
           moveId: nextMoveId(now),
@@ -459,7 +556,12 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           status: 'prepared',
           createdAt: now,
           participants,
-          roomCountsBefore: { source: yield* roomCounts(source), target: yield* roomCounts(target) },
+          sourcePlayersBefore: sourceRoster.filter(({ leavingAt }) => leavingAt === undefined).map(({ playerId, level, lvSeq }) => ({
+            playerId,
+            ...(level === undefined ? {} : { levelId: level }),
+            ...(lvSeq === undefined ? {} : { lvSeq }),
+          })),
+          roomCountsBefore: { source: roomCounts(source, sourceRoster), target: roomCounts(target, yield* rooms.playersIn(target.roomId)) },
           arrived: [],
           left: [],
           failed: [],
@@ -476,6 +578,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         if (!claimed) return yield* new CommandError({ message: 'a room already has an active move', code: ResultCode.CONFLICT })
         yield* record('move', 'move.prepared', `move ${transaction.moveId} planned`, transaction, {
           participants: participants.map(({ playerId, levelId, lvSeq }) => ({ playerId, levelId, lvSeq })),
+          sourcePlayersBefore: transaction.sourcePlayersBefore,
         })
 
         // 1. Target reserves capacity.
@@ -637,12 +740,16 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           return yield* error
         }
         if (committed.success.code !== ResultCode.OK) {
+          const bondConflict = yield* sourceStateFromAck(transaction, committed.success.data)
           const error = yield* failMove(
             transaction,
             committed.success.message ?? 'source refused the commit',
             committed.success.code,
             'source_commit',
-            { participantChange: participantChange(committed.success.data) },
+            {
+              participantChange: participantChange(committed.success.data),
+              ...(bondConflict === undefined ? {} : { bondConflict }),
+            },
           )
           yield* cancelHold(transaction, target, prepared.success.data)
           return yield* error

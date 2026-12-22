@@ -109,6 +109,12 @@ export const makeRuntime = (deps: RuntimeDeps) =>
     let shuttingDown = false
     const sockets = new Set<Duplex>()
     const nodeSockets = new Set<WebSocket>()
+    const reclaims = new Map<string, { connectedAt: number; timer: ReturnType<typeof setTimeout> }>()
+    const cancelReclaim = (nodeId: string) => {
+      const pendingReclaim = reclaims.get(nodeId)
+      if (pendingReclaim !== undefined) clearTimeout(pendingReclaim.timer)
+      reclaims.delete(nodeId)
+    }
     /** Last time any frame (including pong) arrived on each socket. */
     const lastActivity = new WeakMap<WebSocket, number>()
     /** Per-socket: rooms for which a resync was recently requested. */
@@ -176,12 +182,16 @@ export const makeRuntime = (deps: RuntimeDeps) =>
         ws.once('close', () => nodeSockets.delete(ws))
 
         let closed = false
+        const retire = () => {
+          closed = true
+          ws.terminate()
+        }
         const writer = {
           write: (text: string): Effect.Effect<void, CommandError> =>
             Effect.tryPromise({
               try: () =>
                 new Promise<void>((resolve, reject) => {
-                  if (closed || ws.readyState !== ws.OPEN) {
+                  if (closed || ws.readyState !== ws.OPEN || !deps.gateway.isCurrent(session)) {
                     reject(
                       new CommandError({
                         message: 'node socket is closed',
@@ -204,25 +214,32 @@ export const makeRuntime = (deps: RuntimeDeps) =>
           bufferedBytes: () => ws.bufferedAmount,
         }
 
-        void Effect.runPromise(
+        const opened = Effect.runPromise(
           deps.gateway.open({
             session,
             writer,
+            onSuperseded: retire,
             handlers: {
               onAck: () => Effect.void,
               onInvalid: () => Effect.void,
               onFrame: () => Effect.void,
-              onConnect: () => Effect.void,
+              onConnect: () => Effect.sync(() => cancelReclaim(session.nodeId)),
               onDisconnect: () => Effect.void,
             },
           }),
-        )
+        ).then((accepted) => {
+          if (!accepted) retire()
+          return accepted
+        })
 
         ws.on('message', (data, isBinary) => {
           if (closed || shuttingDown) return
           lastActivity.set(ws, nowMs())
           void Effect.runPromise(
-            handleFrame(data, isBinary, session, ws).pipe(
+            Effect.gen(function* () {
+              if (!(yield* Effect.promise(() => opened)) || closed || shuttingDown || !deps.gateway.isCurrent(session)) return
+              yield* handleFrame(data, isBinary, session, ws)
+            }).pipe(
               // A frame that cannot be processed is a fact worth keeping: it is
               // the difference between "the node sent nonsense" and "the manager
               // threw it away".
@@ -246,54 +263,52 @@ export const makeRuntime = (deps: RuntimeDeps) =>
           closed = true
           void Effect.runPromise(
             Effect.gen(function* () {
-              yield* deps.pending.failNode(
-                session.nodeId,
+              yield* Effect.promise(() => opened)
+              const removed = yield* deps.gateway.close(session, 'socket closed')
+              yield* deps.pending.failConnection(
+                session,
                 new CommandError({
-                  message: `node ${session.nodeId} disconnected`,
+                  message: `node ${session.nodeId} connection closed`,
                   code: ResultCode.NODE_UNAVAILABLE,
                   nodeId: session.nodeId,
                 }),
               )
-              yield* deps.gateway.close(session.nodeId, 'socket closed')
-              // Reclaim the rooms this node owned only after the configured
-              // grace window. A short socket blip must not erase the mirror
-              // (the node keeps running and reconnects with the same node id);
-              // a node that never returns must not leave phantom rooms that the
-              // allocator and planner can select for hours.
-              const grace = config.nodes.graceMs
-              setTimeout(() => {
-                void Effect.runPromise(
-                  Effect.gen(function* () {
-                    // A node that reconnected within the grace window owns its
-                    // rooms again; never reclaim them underneath it.
-                    const health = deps.nodes === undefined
-                      ? undefined
-                      : yield* deps.nodes.node(session.nodeId)
-                    if (health !== undefined && health.connected) return
-                    const rooms = yield* deps.http.rooms.rooms()
-                    const orphaned = rooms.filter((room) => room.nodeId === session.nodeId)
-                    for (const room of orphaned) {
-                      yield* deps.http.rooms.removeRoom(room.roomId)
-                      yield* deps.http.telemetry.forget(room.roomId)
-                    }
-                    if (orphaned.length > 0) {
-                      yield* deps.debugLog.record({
-                        category: 'room',
-                        event: 'room.reclaimed',
-                        message: `reclaimed ${orphaned.length} room(s) from disconnected node ${session.nodeId}`,
-                        nodeId: session.nodeId,
-                      })
-                    }
-                  }),
-                ).catch(() => undefined)
-              }, grace).unref()
+              if (removed && !shuttingDown) scheduleReclaim(session)
             }),
           )
         })
-        ws.on('error', () => {
-          closed = true
-        })
+        ws.on('error', retire)
       })
+    }
+
+    const scheduleReclaim = ({ nodeId, connectedAt }: NodeSession) => {
+      const previous = reclaims.get(nodeId)
+      if (previous !== undefined && previous.connectedAt >= connectedAt) return
+      cancelReclaim(nodeId)
+      const timer = setTimeout(() => {
+        const reclaim = deps.gateway.whileOffline(nodeId, Effect.gen(function* () {
+          if (shuttingDown || reclaims.get(nodeId)?.timer !== timer) return
+          const rooms = yield* deps.http.rooms.roomsOfNode(nodeId)
+          const orphaned = rooms.filter((room) => room.epoch <= connectedAt)
+          for (const room of orphaned) {
+            yield* deps.http.rooms.removeRoom(room.roomId)
+            yield* deps.http.telemetry.forget(room.roomId)
+          }
+          if (orphaned.length > 0) {
+            yield* deps.debugLog.record({
+              category: 'room',
+              event: 'room.reclaimed',
+              message: `reclaimed ${orphaned.length} room(s) from disconnected node ${nodeId}`,
+              nodeId,
+              data: { connectedAt },
+            })
+          }
+        }))
+        void Effect.runPromise(reclaim).finally(() => {
+          if (reclaims.get(nodeId)?.timer === timer) reclaims.delete(nodeId)
+        }).catch(() => undefined)
+      }, config.nodes.graceMs).unref()
+      reclaims.set(nodeId, { connectedAt, timer })
     }
 
     /** Ask a node for a fresh snapshot; rate-limited per room. */
@@ -359,7 +374,8 @@ export const makeRuntime = (deps: RuntimeDeps) =>
 
         const frame: NodeFrame = parsed.frame
         if (frame._tag === 'ack') {
-          const matched = yield* deps.pending.resolve(frame, session.nodeId)
+          const matched = yield* deps.gateway.whileCurrent(session, deps.pending.resolve(frame, session))
+          if (matched === undefined) return
           // Acks for manager-initiated uncorrelated commands (room.resync,
           // room.id_conflict, pings) are expected and were never tracked as
           // pending; recording them as unmatched would only spam the log.
@@ -376,17 +392,15 @@ export const makeRuntime = (deps: RuntimeDeps) =>
 
         if (frame._tag === 'pong') {
           const rtt = Math.max(0, nowMs() - frame.echo)
-          if (deps.nodes !== undefined) yield* deps.nodes.noteRtt(session.nodeId, rtt)
-          if (deps.metrics !== undefined) {
-            yield* deps.metrics.setLabeledGauge('nodeRttMs', [session.nodeId], rtt)
-          }
+          yield* deps.gateway.whileCurrent(session, Effect.gen(function* () {
+            if (deps.nodes !== undefined) yield* deps.nodes.noteRtt(session.nodeId, rtt, session.connectedAt)
+            if (deps.metrics !== undefined) yield* deps.metrics.setLabeledGauge('nodeRttMs', [session.nodeId], rtt)
+          }))
           return
         }
 
-        const outcome = yield* deps.applier.apply({
-          frame,
-          context: { nodeId: session.nodeId, connectedAt: session.connectedAt },
-        })
+        const outcome = yield* deps.gateway.whileCurrent(session, deps.applier.apply({ frame, context: session }))
+        if (outcome === undefined) return
         if (outcome.conflict) {
           // Tell the node its room id is taken; it regenerates and re-announces.
           if (frame._tag === 'hello') {
@@ -413,6 +427,7 @@ export const makeRuntime = (deps: RuntimeDeps) =>
               event: 'node.frame_ignored',
               message: `frame ignored: ${outcome.reason}`,
               nodeId: session.nodeId,
+              data: { connectedAt: session.connectedAt, frameType: frame._tag },
             })
           }
           return
@@ -494,6 +509,7 @@ export const makeRuntime = (deps: RuntimeDeps) =>
       () =>
         new Promise<void>((resolve) => {
           shuttingDown = true
+          for (const nodeId of reclaims.keys()) cancelReclaim(nodeId)
           for (const ws of nodeSockets) ws.close(1001, 'manager shutting down')
           // A peer that ignores the close frame is terminated, so shutdown does
           // not depend on a remote node behaving correctly.

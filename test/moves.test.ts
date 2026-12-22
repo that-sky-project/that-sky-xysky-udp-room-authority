@@ -223,6 +223,40 @@ describe('prepare and commit', () => {
     expect(JSON.stringify(entries)).not.toContain('sessionId')
   })
 
+  it('records planned and source-observed levels when a bonded peer blocks a commit', async () => {
+    const harness = await build({
+      commitCode: ResultCode.CONFLICT,
+      commitDetails: { message: 'bonded peer not included in move', data: {
+        playerId: 'p1', bondedPeerId: 'p2', bondObserved: {
+          player: { levelId: 42, lvSeq: 1 }, peer: { levelId: 42, lvSeq: 1 },
+          roomVersion: 9, at: 1_000, affinityAt: 900, affinityByte: 255, observedFrom: 'peer',
+        },
+      } },
+    })
+    await Effect.runPromise(harness.rooms.putPlayer({
+      playerId: 'p2', roomId: 'r1', nodeId: 'n1', sessionId: 's2', lvSeq: 1, level: 7,
+    }))
+    const result = await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })
+    expect(result).toEqual({ ok: false, code: ResultCode.CONFLICT })
+    const { entries } = await Effect.runPromise(harness.debugLog.list({}))
+    expect(entries.at(-1)?.data).toMatchObject({
+      failure: 'bonded peer not included in move',
+      bondConflict: {
+        playerId: 'p1', bondedPeerId: 'p2',
+        sourceAtCommit: {
+          player: { levelId: 42, lvSeq: 1 }, peer: { levelId: 42, lvSeq: 1 },
+          roomVersion: 9, affinityByte: 255, affinityAgeMs: 100,
+        },
+        plannedSource: [{ playerId: 'p1', levelId: 42, lvSeq: 1 }, { playerId: 'p2', levelId: 7, lvSeq: 1 }],
+        qwdMirrorAtReject: {
+          player: { roomId: 'r1', levelId: 42, lvSeq: 1 },
+          peer: { roomId: 'r1', levelId: 7, lvSeq: 1 },
+        },
+      },
+    })
+    expect(JSON.stringify(entries)).not.toContain('sessionId')
+  })
+
   it('cancels the target hold when the commit fails', async () => {
     const harness = await build({ commitCode: ResultCode.CONFLICT })
     await harness.execute({ sourceRoomId: 'r1', targetRoomId: 'r2', playerIds: ['p1'] })

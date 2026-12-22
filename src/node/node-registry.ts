@@ -79,7 +79,7 @@ export interface NodeRegistryShape {
     readonly remoteAddress: string
     readonly protocolVersion: number
   }) => Effect.Effect<NodeHealth>
-  readonly unregister: (nodeId: string) => Effect.Effect<NodeHealth | undefined>
+  readonly unregister: (nodeId: string, connectedAt?: number) => Effect.Effect<NodeHealth | undefined>
   readonly node: (nodeId: string) => Effect.Effect<NodeHealth | undefined>
   readonly nodes: () => Effect.Effect<ReadonlyArray<NodeHealth>>
   /** Nodes that may currently receive commands, newest first. */
@@ -87,17 +87,17 @@ export interface NodeRegistryShape {
   /** Decide whether one command may be sent right now. */
   readonly admission: (nodeId: string, now: number) => Effect.Effect<Admission>
   /** Turn a refused admission into the error a caller should see. */
-  readonly requireCommand: (nodeId: string, now: number) => Effect.Effect<void, CommandError>
+  readonly requireCommand: (nodeId: string, now: number, connectedAt?: number) => Effect.Effect<void, CommandError>
   readonly noteEvent: (nodeId: string, facts: {
     readonly load?: number | undefined
     readonly isDomainNode?: boolean | undefined
     readonly draining?: boolean | undefined
   }) => Effect.Effect<void>
-  readonly noteBackpressure: (nodeId: string, bytes: number) => Effect.Effect<void>
-  readonly noteSuccess: (nodeId: string) => Effect.Effect<void>
-  readonly noteFailure: (nodeId: string, now: number) => Effect.Effect<void>
+  readonly noteBackpressure: (nodeId: string, bytes: number, connectedAt?: number) => Effect.Effect<void>
+  readonly noteSuccess: (nodeId: string, connectedAt?: number) => Effect.Effect<void>
+  readonly noteFailure: (nodeId: string, now: number, connectedAt?: number) => Effect.Effect<void>
   /** Record the round-trip time measured by a ping/pong exchange. */
-  readonly noteRtt: (nodeId: string, rttMs: number) => Effect.Effect<void>
+  readonly noteRtt: (nodeId: string, rttMs: number, connectedAt?: number) => Effect.Effect<void>
   readonly setRoomCount: (nodeId: string, count: number) => Effect.Effect<void>
   /** Report nodes whose heartbeat lapsed. */
   readonly lapsed: (now: number) => Effect.Effect<ReadonlyArray<string>>
@@ -109,10 +109,10 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
   Effect.gen(function* () {
     const ref = yield* Ref.make<ReadonlyMap<string, NodeHealth>>(new Map())
 
-    const update = (nodeId: string, change: (node: NodeHealth) => NodeHealth) =>
+    const update = (nodeId: string, change: (node: NodeHealth) => NodeHealth, connectedAt?: number) =>
       Ref.update(ref, (value) => {
         const current = value.get(nodeId)
-        if (current === undefined) return value
+        if (current === undefined || (connectedAt !== undefined && current.connectedAt !== connectedAt)) return value
         return new Map(value).set(nodeId, change(current))
       })
 
@@ -132,9 +132,12 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
         return admit(entry, options, now)
       })
 
-    const requireCommand: NodeRegistryShape['requireCommand'] = (nodeId, now) =>
+    const requireCommand: NodeRegistryShape['requireCommand'] = (nodeId, now, connectedAt) =>
       Effect.gen(function* () {
-        const verdict = yield* admission(nodeId, now)
+        const entry = yield* node(nodeId)
+        const verdict = entry === undefined || (connectedAt !== undefined && entry.connectedAt !== connectedAt)
+          ? { allowed: false, reason: 'not_connected' as const }
+          : admit(entry, options, now)
         if (verdict.allowed) return
         return yield* new CommandError({
           message: `node ${nodeId} cannot accept commands (${verdict.reason})`,
@@ -166,10 +169,10 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
           return [next, new Map(value).set(input.nodeId, next)]
         })
 
-    const unregister: NodeRegistryShape['unregister'] = (nodeId) =>
+    const unregister: NodeRegistryShape['unregister'] = (nodeId, connectedAt) =>
       Ref.modify(ref, (value: ReadonlyMap<string, NodeHealth>): readonly [NodeHealth | undefined, ReadonlyMap<string, NodeHealth>] => {
         const current = value.get(nodeId)
-        if (current === undefined) return [undefined, value]
+        if (current === undefined || (connectedAt !== undefined && current.connectedAt !== connectedAt)) return [undefined, value]
         const next = new Map(value)
         next.delete(nodeId)
         return [current, next]
@@ -184,7 +187,7 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
         ...(facts.draining !== undefined ? { draining: facts.draining } : {}),
       }))
 
-    const noteBackpressure: NodeRegistryShape['noteBackpressure'] = (nodeId, bytes) =>
+    const noteBackpressure: NodeRegistryShape['noteBackpressure'] = (nodeId, bytes, connectedAt) =>
       update(nodeId, (entry) => ({
         ...entry,
         backpressureBytes: bytes,
@@ -194,17 +197,17 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
           bytes >= options.backpressureLimitBytes
             ? Math.max(entry.circuitOpenUntil, Date.now() + options.circuitOpenMs)
             : entry.circuitOpenUntil,
-      }))
+      }), connectedAt)
 
-    const noteSuccess: NodeRegistryShape['noteSuccess'] = (nodeId) =>
+    const noteSuccess: NodeRegistryShape['noteSuccess'] = (nodeId, connectedAt) =>
       update(nodeId, (entry) => ({
         ...entry,
         consecutiveFailures: 0,
         circuitOpenUntil: 0,
         lastSeenAt: Date.now(),
-      }))
+      }), connectedAt)
 
-    const noteFailure: NodeRegistryShape['noteFailure'] = (nodeId, now) =>
+    const noteFailure: NodeRegistryShape['noteFailure'] = (nodeId, now, connectedAt) =>
       update(nodeId, (entry) => {
         const consecutiveFailures = entry.consecutiveFailures + 1
         return {
@@ -215,10 +218,10 @@ export const makeNodeRegistry = (options: NodeRegistryOptions) =>
               ? Math.max(entry.circuitOpenUntil, now + options.circuitOpenMs)
               : entry.circuitOpenUntil,
         }
-      })
+      }, connectedAt)
 
-    const noteRtt: NodeRegistryShape['noteRtt'] = (nodeId, rttMs) =>
-      update(nodeId, (entry) => ({ ...entry, rttMs: Math.max(0, rttMs), lastSeenAt: Date.now() }))
+    const noteRtt: NodeRegistryShape['noteRtt'] = (nodeId, rttMs, connectedAt) =>
+      update(nodeId, (entry) => ({ ...entry, rttMs: Math.max(0, rttMs), lastSeenAt: Date.now() }), connectedAt)
 
     const setRoomCount: NodeRegistryShape['setRoomCount'] = (nodeId, count) =>
       update(nodeId, (entry) => ({ ...entry, roomCount: count }))
