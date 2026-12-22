@@ -16,6 +16,8 @@ import { makeAllocation } from '../src/allocation/allocation.js'
 import { makeEventApplier } from '../src/node/event-applier.js'
 import { makeNodeGateway } from '../src/node/node-gateway.js'
 import { makeMoves } from '../src/move/moves.js'
+import { makeMoveScheduler } from '../src/move/scheduler.js'
+import { DEFAULT_PLANNER_OPTIONS } from '../src/move/planner.js'
 import { makeAuth } from '../src/http/auth.js'
 import { makeRuntime, type Runtime } from '../src/runtime/server.js'
 import WebSocket from 'ws'
@@ -45,7 +47,7 @@ interface Wiring {
   readonly wsUrl: string
 }
 
-const start = async (): Promise<Wiring> =>
+const start = async (protectedLevels: ReadonlySet<number> = new Set()): Promise<Wiring> =>
   Effect.runPromise(
     Effect.gen(function* () {
       const config = { ...baseConfig, http: { ...baseConfig.http, port: 0 } }
@@ -66,9 +68,13 @@ const start = async (): Promise<Wiring> =>
       const commands = yield* makeNodeCommands({ nodes, writers, pending })
       const applier = yield* makeEventApplier({ rooms, telemetry, nodes, holds, debugLog, metrics })
       const moves = yield* makeMoves(
-        { reservationTtlMs: 30_000, prepareTimeoutMs: 1_000, arrivalTimeoutMs: 2_000 },
-        { rooms, nodes, commands, endpoints, debugLog, metrics },
+        { reservationTtlMs: 30_000, prepareTimeoutMs: 1_000, arrivalTimeoutMs: 2_000, protectedLevels },
+        { rooms, nodes, commands, endpoints, debugLog, metrics, holds },
       )
+      const scheduler = yield* makeMoveScheduler({
+        planner: { ...DEFAULT_PLANNER_OPTIONS, protectedLevels },
+        confirmationCycles: 5, budgetPerCycle: 8, maxAttemptsPerCycle: 4, maxCycleMs: 1_000,
+      }, { rooms, telemetry, moves, debugLog, nodes })
       const allocation = yield* makeAllocation(
         {
           candidateRoomLimit: 32,
@@ -77,9 +83,9 @@ const start = async (): Promise<Wiring> =>
           requestTimeoutMs: 3_000,
           retryBaseMs: 10,
           retryMaxMs: 100,
-          protectedLevels: new Set(config.move.protectedLevels),
+          protectedLevels,
         },
-        { rooms, nodes, holds, endpoints, commands },
+        { rooms, nodes, holds, endpoints, commands, protectedDestinations: moves.protectedDestinations },
       )
       const auth = makeAuth({ token: TOKEN })
       const gateway = yield* makeNodeGateway({ nodes, writers, auth, debugLog })
@@ -87,6 +93,7 @@ const start = async (): Promise<Wiring> =>
         config,
         gateway,
         applier,
+        scheduler,
         moves,
         pending,
         debugLog,
@@ -169,6 +176,62 @@ const snapshot = (
   })
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+it('isolates a protected entrant from telemetry without a scheduler tick or settle delay', async () => {
+  const protectedLevel = 3905084854
+  const wiring = await start(new Set([protectedLevel]))
+  const source = await connectNode(wiring, 'source')
+  const target = await connectNode(wiring, 'target')
+  try {
+    type Command = { id: number; _tag: string; op?: { _tag: string; playerIds: string[]; moveId: string } }
+    const received: Command[] = []
+    let prepared: Command | undefined
+    const ack = (socket: WebSocket, id: number, data = {}) =>
+      socket.send(JSON.stringify({ _tag: 'ack', v: 2, id, code: ResultCode.OK, data }))
+    source.on('message', (bytes) => {
+      const frame = JSON.parse(bytes.toString()) as Command
+      if (frame._tag === 'command' && frame.op?._tag === 'move.commit') {
+        received.push(frame)
+        ack(source, frame.id, { accepted: true, movedPlayerIds: frame.op.playerIds, failedPlayerIds: [] })
+      }
+    })
+    target.on('message', (bytes) => {
+      const frame = JSON.parse(bytes.toString()) as Command
+      if (frame._tag === 'command' && frame.op?._tag === 'move.prepare') prepared = frame
+    })
+    const entrant = { playerId: 'entrant', sessionId: 'source-e', lvSeq: 1, status: 'ACTIVE', levelId: 42 }
+    const stays = { playerId: 'stays', sessionId: 'source-s', lvSeq: 1, status: 'ACTIVE', levelId: 42 }
+    const from = 'from-room', to = 'empty-room'
+    source.send(hello(from, '127.0.0.1', 7701))
+    target.send(hello(to, '127.0.0.1', 7702))
+    source.send(snapshot(from, '127.0.0.1', 7701, 1, [entrant, stays]))
+    target.send(snapshot(to, '127.0.0.1', 7702, 1))
+    await expect.poll(async () => (await get(wiring, '/players/entrant/room')).status).toBe(200)
+    await expect.poll(async () => (await (await get(wiring, '/debug/cluster')).text()).includes(to)).toBe(true)
+
+    const changed = { ...entrant, lvSeq: 2, levelId: protectedLevel }
+    source.send(snapshot(from, '127.0.0.1', 7701, 2, [changed, stays]))
+    await expect.poll(() => prepared?.op, { timeout: 1_200 }).toMatchObject({ playerIds: ['entrant'] })
+    const allocation = await post(wiring, '/allocate', { playerId: 'other', level: 42 })
+    expect(await allocation.json()).toMatchObject({ code: ResultCode.NO_CAPACITY })
+    if (prepared === undefined) throw new Error('missing prepare')
+    ack(target, prepared.id, { expiresAt: Date.now() + 20_000, reservationToken: 'entry-lease' })
+    await expect.poll(() => received[0]?.op).toMatchObject({ playerIds: ['entrant'], moveId: prepared.op?.moveId })
+
+    source.send(snapshot(from, '127.0.0.1', 7701, 3, [stays]))
+    target.send(snapshot(to, '127.0.0.1', 7702, 2, [{ ...changed, sessionId: 'target-e' }]))
+    await expect.poll(async () => (await (await get(wiring, '/players/entrant/room')).json()) as unknown)
+      .toMatchObject({ data: { roomId: to } })
+    const known = await post(wiring, '/allocate', { playerId: 'entrant' })
+    expect(await known.json()).toMatchObject({ code: ResultCode.NO_CAPACITY })
+    const manual = await post(wiring, '/debug/move', { sourceRoomId: to, targetRoomId: from, playerIds: ['entrant'] })
+    expect(manual.status).toBe(409)
+  } finally {
+    source.close()
+    target.close()
+    await Effect.runPromise(wiring.runtime.stop)
+  }
+})
 
 describe('end-to-end', () => {
   let wiring: Wiring

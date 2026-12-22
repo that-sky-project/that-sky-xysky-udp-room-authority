@@ -101,22 +101,13 @@ export interface Evaluation {
   readonly score: number
 }
 
-const hasProtectedLevel = (
-  candidate: SelectionCandidate,
+export const hasProtectedLevel = (
+  levels: ReadonlySet<number>,
   protectedLevels: ReadonlySet<number>,
 ): boolean => {
-  for (const level of candidate.levels) if (protectedLevels.has(level)) return true
+  for (const level of levels) if (protectedLevels.has(level)) return true
   return false
 }
-
-/**
- * Place a room in a tier for this player.
- *
- * - tier 0: the default, no protected complication
- * - tier 1: a protected player joining a room that is empty or already
- *   protected-free and single-level; allowed, but worse than a clean room
- * - `undefined`: this room must not receive this player at all
- */
 /**
  * Whether a room's current occupancy can accept a player of `level` without
  * creating a mixed (crossed) room.
@@ -143,28 +134,12 @@ export const levelTierOf = (
   candidate: SelectionCandidate,
   context: SelectionContext,
 ): LevelTier | undefined => {
-  const protectedPlayer = context.level !== undefined && context.protectedLevels.has(context.level)
-  const roomProtected = hasProtectedLevel(candidate, context.protectedLevels)
+  if ((context.level !== undefined && context.protectedLevels.has(context.level)) ||
+    hasProtectedLevel(candidate.levels, context.protectedLevels)) return undefined
   const isEmpty =
     candidate.occupancy.effective === 0 &&
     candidate.levels.size === 0 &&
     candidate.unknownLevels === 0
-
-  if (context.protectedLevels.size > 0) {
-    if (protectedPlayer) {
-      // A protected player is only ever placed in a room with no protected
-      // occupant, and only when the room's composition is fully known: an
-      // unknown occupant might be on the protected level.
-      if (roomProtected) return undefined
-      if (candidate.occupancy.effective === 0) return 0
-      if (candidate.unknownLevels > 0) return undefined
-      if (candidate.levels.size > 1) return undefined
-      return candidate.levels.size > 0 ? 1 : undefined
-    }
-    // A non-protected player may never enter a room that already holds a
-    // protected level, under any circumstances.
-    if (roomProtected) return undefined
-  }
 
   // A player without a level can only be placed into a genuinely empty room:
   // anywhere else risks creating a mixed ("crossed") room.

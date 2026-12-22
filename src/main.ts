@@ -80,13 +80,15 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
     })
     const commands = yield* makeNodeCommands({ nodes, writers, pending })
     const applier = yield* makeEventApplier({ rooms, telemetry, nodes, holds, debugLog, metrics })
+    const protectedLevels = new Set(config.move.protectedLevels)
     const moves = yield* makeMoves(
       {
         reservationTtlMs: config.move.reservationTtlMs,
         prepareTimeoutMs: config.move.prepareTimeoutMs,
         arrivalTimeoutMs: config.move.arrivalTimeoutMs,
+        protectedLevels,
       },
-      { rooms, nodes, commands, endpoints, debugLog, metrics },
+      { rooms, nodes, commands, endpoints, debugLog, metrics, holds },
     )
     const scheduler = yield* makeMoveScheduler(
       {
@@ -102,7 +104,7 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
           isolationMinPlayers: config.move.levelIsolationMinLevelPlayers,
           isolationMinAdvantage: 0,
           sparseRoomThreshold: config.move.levelIsolationSparseRoomThreshold,
-          protectedLevels: new Set(config.move.protectedLevels),
+          protectedLevels,
         },
         confirmationCycles: config.move.confirmationCycles,
         budgetPerCycle: config.move.budgetPerCycle,
@@ -119,7 +121,7 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
         requestTimeoutMs: config.http.requestTimeoutMs,
         retryBaseMs: config.move.retryBaseMs,
         retryMaxMs: config.move.retryMaxMs,
-        protectedLevels: new Set(config.move.protectedLevels),
+        protectedLevels,
         weights: {
           preferredFillTarget: config.rooms.preferredFillTarget,
           fillDistanceWeight: 8,
@@ -131,7 +133,7 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
           unknownLevelPenalty: config.rooms.unknownLevelPenalty,
         },
       },
-      { rooms, nodes, holds, endpoints, commands },
+      { rooms, nodes, holds, endpoints, commands, protectedDestinations: moves.protectedDestinations },
     )
     const auth = makeAuth({ token: config.http.apiToken })
     const gateway = yield* makeNodeGateway({ nodes, writers, auth, debugLog })
@@ -140,6 +142,7 @@ export const main = (): Effect.Effect<void, ConfigError | CommandError> =>
       config,
       gateway,
       applier,
+      scheduler,
       moves,
       pending,
       debugLog,

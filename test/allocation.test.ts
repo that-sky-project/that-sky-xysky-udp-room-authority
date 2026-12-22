@@ -240,10 +240,18 @@ describe('protected levels', () => {
     if (!result.ok) expect(result.error.code).toBe(ResultCode.NO_CAPACITY)
   })
 
-  it('places a protected player into an empty room', async () => {
+  it('does not allocate a protected level even with an empty room', async () => {
     const harness = await setup({ protectedLevels: [PROTECTED] })
     const result = await harness.run({ playerId: 'p1', level: PROTECTED })
-    expect(result.ok).toBe(true)
+    expect(result).toMatchObject({ ok: false, error: { code: ResultCode.NO_CAPACITY } })
+    expect(harness.sent).toEqual([])
+  })
+
+  it('does not reuse a known location in a protected room', async () => {
+    const harness = await setup({ level: PROTECTED, playersPerRoom: 1, protectedLevels: [PROTECTED] })
+    const result = await harness.run({ playerId: 'existing-0-0' })
+    expect(result).toMatchObject({ ok: false, error: { code: ResultCode.NO_CAPACITY } })
+    expect(harness.sent).toEqual([])
   })
 })
 

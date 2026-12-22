@@ -57,6 +57,7 @@ export interface Rejection {
 export interface PlayerTimestamps {
   readonly roomJoinedAt: number
   readonly levelChangedAt: number | undefined
+  readonly pendingLevelSplit: boolean
 }
 
 /** History used to derive the settle windows the planner checks. */
@@ -66,6 +67,7 @@ interface PlayerHistory {
   readonly levelId: number | undefined
   readonly roomJoinedAt: number
   readonly levelChangedAt: number | undefined
+  readonly pendingLevelSplit: boolean
 }
 
 /** One room's accepted mirror state. */
@@ -238,6 +240,7 @@ export const makeTelemetryStore = () =>
           result.set(playerId, {
             roomJoinedAt: history.roomJoinedAt,
             levelChangedAt: history.levelChangedAt,
+            pendingLevelSplit: history.pendingLevelSplit,
           })
         }
         return result
@@ -271,6 +274,7 @@ export const makeTelemetryStore = () =>
             levelId: level,
             roomJoinedAt: now,
             levelChangedAt: undefined,
+            pendingLevelSplit: false,
           })
           continue
         }
@@ -281,13 +285,19 @@ export const makeTelemetryStore = () =>
           previous.sessionId !== observation.sessionId
         const levelChanged =
           level !== undefined && previous.levelId !== undefined && previous.levelId !== level
+        const pendingLevelSplit = !roomChanged && !sessionChanged && roster.size > 1 &&
+          (levelChanged || previous.pendingLevelSplit)
         if (!roomChanged && !sessionChanged && !levelChanged) {
           // Still refresh an identity that was previously unknown.
-          if (previous.sessionId === undefined && observation.sessionId !== undefined) {
-            history.set(playerId, { ...previous, sessionId: observation.sessionId })
-          }
-          if (previous.levelId === undefined && level !== undefined) {
-            history.set(playerId, { ...previous, levelId: level })
+          if (pendingLevelSplit !== previous.pendingLevelSplit ||
+            (previous.sessionId === undefined && observation.sessionId !== undefined) ||
+            (previous.levelId === undefined && level !== undefined)) {
+            history.set(playerId, {
+              ...previous,
+              sessionId: observation.sessionId ?? previous.sessionId,
+              levelId: level ?? previous.levelId,
+              pendingLevelSplit,
+            })
           }
           continue
         }
@@ -297,6 +307,7 @@ export const makeTelemetryStore = () =>
           levelId: level ?? previous.levelId,
           roomJoinedAt: roomChanged || sessionChanged ? now : previous.roomJoinedAt,
           levelChangedAt: levelChanged ? now : previous.levelChangedAt,
+          pendingLevelSplit,
         })
       }
       // A player no longer in any room's roster keeps history until the room is

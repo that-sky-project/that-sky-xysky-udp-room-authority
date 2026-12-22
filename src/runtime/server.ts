@@ -18,6 +18,7 @@ import { createHttpApp, type HttpDeps } from '../http/routes.js'
 import { NodeGateway, type NodeGatewayShape, type NodeSession } from '../node/node-gateway.js'
 import { EventApplier, type EventApplierShape } from '../node/event-applier.js'
 import { Moves, type MovesShape } from '../move/moves.js'
+import type { MoveSchedulerShape } from '../move/scheduler.js'
 import { CommandError, type PendingCommandsShape } from '../node/pending-commands.js'
 import { DebugLog, type DebugLogShape } from '../http/debug-log.js'
 import { NodeRegistry, type NodeRegistryShape } from '../node/node-registry.js'
@@ -51,6 +52,7 @@ export interface RuntimeDeps {
   readonly config: Config
   readonly gateway: NodeGatewayShape
   readonly applier: EventApplierShape
+  readonly scheduler?: Pick<MoveSchedulerShape, 'runProtectedRoom'>
   readonly moves: MovesShape
   readonly pending: PendingCommandsShape
   readonly debugLog: DebugLogShape
@@ -420,12 +422,7 @@ export const makeRuntime = (deps: RuntimeDeps) =>
         if (frame._tag === 'notify') {
           switch (frame.event._tag) {
             case 'move.result':
-              yield* deps.moves.noteMoveResult({
-                moveId: frame.event.moveId,
-                accepted: frame.event.accepted,
-                movedPlayerIds: frame.event.movedPlayerIds,
-                failedPlayerIds: frame.event.failedPlayerIds,
-              })
+              yield* deps.moves.noteMoveResult(frame.event)
               break
             case 'move.completed':
               yield* deps.moves.noteCompleted({
@@ -466,6 +463,9 @@ export const makeRuntime = (deps: RuntimeDeps) =>
           // Target arrivals and source departures can land in either order;
           // re-check active transactions after the mirror has been updated.
           yield* (deps.moves.reconcile?.() ?? Effect.void)
+          if (!shuttingDown && deps.scheduler !== undefined) {
+            yield* deps.scheduler.runProtectedRoom(frame._tag === 'delta' ? frame.roomId : frame.state.roomId)
+          }
         }
       })
 

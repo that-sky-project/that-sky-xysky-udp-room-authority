@@ -74,9 +74,9 @@ describe('level tiers', () => {
     expect(tier).toBeUndefined()
   })
 
-  it('places a protected player into a truly empty room', () => {
+  it('keeps protected levels out of automatic allocation even when a room is empty', () => {
     const tier = levelTierOf(candidate({ players: 0 }), context({ level: 3905084854 }))
-    expect(tier).toBe(0)
+    expect(tier).toBeUndefined()
   })
 
   it('refuses a protected player when occupants have unknown levels', () => {
@@ -103,9 +103,9 @@ describe('level tiers', () => {
     expect(tier).toBeUndefined()
   })
 
-  it('allows a protected player into a clean room of another level at tier one', () => {
+  it('does not allocate a protected player into a room on another level', () => {
     const tier = levelTierOf(candidate({ players: 2, levels: [7] }), context({ level: 3905084854 }))
-    expect(tier).toBe(1)
+    expect(tier).toBeUndefined()
   })
 })
 
@@ -188,7 +188,7 @@ describe('selection', () => {
     expect(outcome).toMatchObject({ kind: 'selected', roomId: 'right' })
   })
 
-  it('prefers a clean room over a degraded one for a protected player', () => {
+  it('reports level_blocked for a protected request regardless of candidate rooms', () => {
     const outcome = selectRoom(
       [
         candidate({ roomId: 'degraded', players: 3, levels: [7] }),
@@ -196,7 +196,7 @@ describe('selection', () => {
       ],
       context({ level: 3905084854 }),
     )
-    expect(outcome).toMatchObject({ kind: 'selected', roomId: 'empty' })
+    expect(outcome).toMatchObject({ kind: 'none', reason: 'level_blocked' })
   })
 
   it('is deterministic for equal scores', () => {

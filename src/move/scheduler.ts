@@ -1,9 +1,10 @@
 import { Context, Effect, Layer, Ref } from 'effect'
 import { MAX_MOVE_GROUP, ROOM_CAPACITY, ResultCode } from '@that-sky/qwd-protocol'
-import { Moves, type MovesShape } from './moves.js'
+import { Moves, moveLogContext, type MovesShape } from './moves.js'
 import {
   activityOf,
   availableSlots,
+  hasProtectedLevel,
   planIsolation,
   planMerge,
   type MovePlan,
@@ -68,6 +69,7 @@ export interface StabilityEntry {
 export interface MoveSchedulerShape {
   /** Run one planning cycle now. Returns the number of plans attempted. */
   readonly runCycle: (now?: number) => Effect.Effect<number>
+  readonly runProtectedRoom: (roomId: string) => Effect.Effect<void>
   readonly stability: () => Effect.Effect<ReadonlyArray<StabilityEntry>>
 }
 
@@ -137,6 +139,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
     const memory = yield* Ref.make<ReadonlyMap<string, MoveMemory>>(new Map())
     const rejectedPlans = yield* Ref.make<ReadonlyMap<string, RejectedPlan>>(new Map())
     const running = yield* Ref.make(false)
+    const protectedRunning = new Set<string>()
 
     /** Build the planning view for every known room. */
     const buildView = (now: number): Effect.Effect<PlanningView> =>
@@ -181,7 +184,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
                 ...(sessionId === undefined ? {} : { sessionId }),
                 ...(lvSeq === undefined ? {} : { lvSeq }),
                 ...(level === undefined ? {} : { levelId: level }),
-                ...(stamps === undefined ? {} : { roomJoinedAt: stamps.roomJoinedAt }),
+                ...(stamps === undefined ? {} : { roomJoinedAt: stamps.roomJoinedAt, pendingLevelSplit: stamps.pendingLevelSplit }),
                 ...(stamps?.levelChangedAt === undefined ? {} : { levelChangedAt: stamps.levelChangedAt }),
                 ...(moved.get(location.playerId) === undefined
                   ? {}
@@ -249,26 +252,30 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
         return stable
       })
 
-    const cycle = (now: number): Effect.Effect<number> =>
+    const cycle = (now: number, protectedSource?: string): Effect.Effect<number> =>
       Effect.gen(function* () {
         const view = yield* buildView(now)
-        const stableRooms = yield* refreshStability()
+        const protectedRooms = new Set(view.rooms.filter((room) => hasProtectedLevel(room, options.planner.protectedLevels))
+          .map(({ roomId }) => roomId))
 
-        // 1. Mandatory isolation for every room; a mixed room must converge.
         const plans: MovePlan[] = []
         for (const source of view.rooms) {
           if (source.draining) continue
+          if (protectedSource !== undefined && (source.roomId !== protectedSource || !protectedRooms.has(source.roomId))) continue
           const targets = view.targets.filter((target) => target.room.roomId !== source.roomId)
           plans.push(...planIsolation(source, targets, options.planner, now))
         }
+        plans.sort((a, b) => Number(protectedRooms.has(b.sourceRoomId)) - Number(protectedRooms.has(a.sourceRoomId)))
 
-        // 2. Optional merge, only for rooms whose roster has held still.
-        for (const source of view.rooms) {
-          if (!stableRooms.has(source.roomId)) continue
-          const activity = view.activityByRoom.get(source.roomId)
-          if (activity === undefined) continue
-          const outcome = planMerge(source, activity, view.targets, options.planner, now)
-          if (outcome.kind === 'plan') plans.push(outcome.plan)
+        if (protectedSource === undefined) {
+          const stableRooms = yield* refreshStability()
+          for (const source of view.rooms) {
+            if (!stableRooms.has(source.roomId)) continue
+            const activity = view.activityByRoom.get(source.roomId)
+            if (activity === undefined) continue
+            const outcome = planMerge(source, activity, view.targets, options.planner, now)
+            if (outcome.kind === 'plan') plans.push(outcome.plan)
+          }
         }
 
         // 3. Execute, claiming participants so plans cannot overlap.
@@ -311,7 +318,11 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
           // because its source room is already claimed. Player/target overlap
           // is prevented by claimedPlayers and claimedRooms below.
           if (busyRooms.has(plan.sourceRoomId)) continue
-          const rejectionKey = planKey(plan)
+          const protectedSplit = plan.reason === 'level_isolation' && protectedRooms.has(plan.sourceRoomId)
+          const sourceView = protectedSplit ? view.rooms.find(({ roomId }) => roomId === plan.sourceRoomId) : undefined
+          const generations = sourceView?.players.filter(({ playerId }) => plan.playerIds.includes(playerId))
+            .map(({ playerId, sessionId, lvSeq }) => `${playerId}:${sessionId}:${lvSeq}`).sort().join(',')
+          const rejectionKey = generations === undefined ? planKey(plan) : `${planKey(plan)}:${generations}`
           const lastRejection = rejected.get(rejectionKey)
           if (
             lastRejection !== undefined &&
@@ -327,7 +338,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
             (roomId, index, list) =>
               roomId !== plan.sourceRoomId &&
               list.indexOf(roomId) === index &&
-              !targetBlockedFor(plan, roomId) &&
+              (protectedSplit || !targetBlockedFor(plan, roomId)) &&
               !busyRooms.has(roomId) &&
               !claimedRooms.has(roomId) &&
               !unavailableRooms.has(roomId),
@@ -378,7 +389,15 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
                 message: `plan rejected: ${outcome.failure.message}`,
                 roomId: plan.sourceRoomId,
                 playerIds: [...plan.playerIds],
-                data: { reason: plan.reason, error: outcome.failure.message, targetRoomId },
+                data: {
+                  reason: plan.reason,
+                  error: outcome.failure.message,
+                  code: outcome.failure.code,
+                  sourceRoomId: plan.sourceRoomId,
+                  targetRoomId,
+                  groupSize: plan.playerIds.length,
+                  levelId: plan.levelId,
+                },
               })
               if (TARGET_RETRYABLE.has(outcome.failure.code)) continue
               break
@@ -412,10 +431,15 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
               roomId: plan.sourceRoomId,
               playerIds: [...plan.playerIds],
               data: {
-                moveId: outcome.success.transaction.moveId,
-                reason: plan.reason,
+                ...moveLogContext(outcome.success.transaction),
                 status: outcome.success.kind,
-                targetRoomId,
+                ...(outcome.success.kind === 'failed' ? {
+                  failure: outcome.success.reason,
+                  sourceRejection: outcome.success.transaction.sourceRejection,
+                  arrived: outcome.success.transaction.arrived,
+                  left: outcome.success.transaction.left,
+                  failed: outcome.success.transaction.failed,
+                } : {}),
               },
             })
             if (completed) {
@@ -452,6 +476,22 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
         return yield* cycle(now).pipe(Effect.ensuring(Ref.set(running, false)))
       })
 
+    const runProtectedRoom: MoveSchedulerShape['runProtectedRoom'] = (roomId) =>
+      Effect.gen(function* () {
+        if (options.planner.protectedLevels.size === 0 || protectedRunning.has(roomId)) return
+        const roster = yield* telemetry.roster(roomId)
+        if (roster.size < 2) return
+        const levels = new Set([...roster.values()].map((player) => player.levelId).filter((id): id is number => id !== undefined && id > 0))
+        if (![...levels].some((id) => options.planner.protectedLevels.has(id))) return
+        if (levels.size < 2) {
+          const stamps = yield* telemetry.timestamps(roomId)
+          if (![...stamps.values()].some(({ pendingLevelSplit }) => pendingLevelSplit)) return
+        }
+        if (protectedRunning.has(roomId)) return
+        protectedRunning.add(roomId)
+        yield* cycle(Date.now(), roomId).pipe(Effect.ensuring(Effect.sync(() => { protectedRunning.delete(roomId) })))
+      })
+
     const stabilityView: MoveSchedulerShape['stability'] = () =>
       Effect.map(Ref.get(stability), (state) =>
         [...state.entries()].map(([roomId, record]) => ({
@@ -461,7 +501,7 @@ export const makeMoveScheduler = (options: MoveSchedulerOptions, deps: Scheduler
         })),
       )
 
-    return { runCycle, stability: stabilityView } satisfies MoveSchedulerShape
+    return { runCycle, runProtectedRoom, stability: stabilityView } satisfies MoveSchedulerShape
   })
 
 export const moveSchedulerLayer = (options: MoveSchedulerOptions) =>

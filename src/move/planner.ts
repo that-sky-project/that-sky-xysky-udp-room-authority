@@ -105,6 +105,7 @@ export interface PlannablePlayer extends ActivityPlayer {
   readonly status?: PlayerStatus | undefined
   /** When this player last changed level, if known. */
   readonly levelChangedAt?: number | undefined
+  readonly pendingLevelSplit?: boolean | undefined
   /** When this player last joined a room, if known. */
   readonly roomJoinedAt?: number | undefined
   /** When the scheduler last completed a move for this player. */
@@ -134,6 +135,7 @@ export const eligibilityOf = (
   player: PlannablePlayer,
   options: PlannerOptions,
   now: number,
+  protectedSplit = false,
 ): Eligibility => {
   if (now - player.receivedAt > 10_000 || player.receivedAt > now) {
     return { movable: false, reason: 'stale' }
@@ -145,6 +147,7 @@ export const eligibilityOf = (
     return { movable: false, reason: 'missing_identity' }
   }
   if (player.levelId === undefined) return { movable: false, reason: 'unknown_level' }
+  if (protectedSplit) return { movable: true }
   if (options.protectedLevels.has(player.levelId)) {
     return { movable: false, reason: 'protected_level' }
   }
@@ -174,10 +177,11 @@ export const movableByLevel = (
   room: PlanRoom,
   options: PlannerOptions,
   now: number,
+  protectedSplit = false,
 ): Map<number, PlannablePlayer[]> => {
   const groups = new Map<number, PlannablePlayer[]>()
   for (const player of room.players) {
-    if (!eligibilityOf(player, options, now).movable) continue
+    if (!eligibilityOf(player, options, now, protectedSplit).movable) continue
     const level = player.levelId
     if (level === undefined) continue
     const group = groups.get(level) ?? []
@@ -298,8 +302,36 @@ export const planIsolation = (
   const protectedRoom = hasProtectedLevel(source, options.protectedLevels)
   const levels = levelsIn(source)
 
-  if (!protectedRoom && levels.size < 2) return []
-  if (compositionSettling(source, options, now)) return []
+  if (protectedRoom && source.occupancy > 1 && source.physical.length > 1) {
+    const entrants = source.physical.filter((player) => player.pendingLevelSplit &&
+      player.levelId !== undefined && options.protectedLevels.has(player.levelId))
+    if (entrants.length > 0) {
+      const destinations = targets.filter((target) => target.room.roomId !== source.roomId &&
+        !target.room.draining && target.room.occupancy === 0 && target.room.physical.length === 0 &&
+        (target.room.reservedSlots ?? 0) === 0 && effectiveFreeSlots(target) > 0).sort(byRoomId)
+      const plans: MovePlan[] = []
+      for (const entrant of entrants) {
+        if (!eligibilityOf(entrant, options, now, true).movable ||
+          bondedPeerOutside([entrant.playerId], source.physical) !== undefined) continue
+        const destination = destinations[plans.length]
+        if (destination === undefined) break
+        const alternatives = destinations.slice(plans.length + 1).map(({ room }) => room.roomId)
+        plans.push({
+          playerIds: [entrant.playerId],
+          sourceRoomId: source.roomId,
+          targetRoomId: destination.room.roomId,
+          reason: 'level_isolation',
+          levelId: entrant.levelId,
+          gain: 0,
+          ...(alternatives.length ? { alternativeTargets: alternatives } : {}),
+        })
+      }
+      return plans
+    }
+  }
+
+  if (levels.size < 2) return []
+  if (!protectedRoom && compositionSettling(source, options, now)) return []
 
   const physicalByLevel = new Map<number, PlannablePlayer[]>()
   for (const player of source.physical) {
@@ -308,7 +340,7 @@ export const planIsolation = (
     list.push(player)
     physicalByLevel.set(player.levelId, list)
   }
-  const movable = movableByLevel(source, options, now)
+  const movable = movableByLevel(source, options, now, protectedRoom)
 
   /** The complete travelling group for one level, or undefined when it cannot move as one batch. */
   const completeGroup = (levelId: number): ReadonlyArray<PlannablePlayer> | undefined => {

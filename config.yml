@@ -57,7 +57,7 @@ move:
   minimumGain: 0.15
   levelChangeCooldownMs: 6000
   joinSettleMs: 6000
-  # Maps that quarantine their room: players on these are never moved.
+  # Excluded from allocation and ordinary moves. An in-room transition triggers an immediate split into an empty room.
   protectedLevels: [ 3905084854, 1274288158 ]
 
 debug:

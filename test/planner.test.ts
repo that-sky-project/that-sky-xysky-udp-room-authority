@@ -32,6 +32,7 @@ const room = (over: Partial<PlanRoom> & { roomId: string }): PlanRoom => {
   return {
     roomId: over.roomId,
     occupancy: over.occupancy ?? players.length,
+    reservedSlots: over.reservedSlots,
     capacity: 8,
     draining: over.draining ?? false,
     players,
@@ -231,7 +232,31 @@ describe('isolation', () => {
     expect(plans.map((plan) => plan.levelId).sort()).toEqual([1, 2])
   })
 
-  it('never moves a protected player', () => {
+  it('splits the protected entrant immediately and only into an unoccupied, unreserved room', () => {
+    const levelId = 3905084854
+    const options = { ...OPTIONS, protectedLevels: new Set([levelId]) }
+    const entrant = player({ playerId: 'entrant', levelId, pendingLevelSplit: true, levelChangedAt: NOW,
+      roomJoinedAt: NOW, movedAt: NOW })
+    const source = room({ roomId: 'r1', players: [entrant, player({ playerId: 'stay', levelId: 1 })] })
+    const blocked = [
+      target(room({ roomId: 'protected', players: [player({ playerId: 'direct', levelId })] })),
+      target(room({ roomId: 'reserved', reservedSlots: 1 })),
+      target(room({ roomId: 'ordinary', players: [player({ playerId: 'ordinary', levelId: 1 })] })),
+    ]
+    expect(planIsolation(source, blocked, options, NOW)).toEqual([])
+    expect(planIsolation(source, [...blocked, target(room({ roomId: 'empty' }))], options, NOW)).toEqual([
+      expect.objectContaining({ playerIds: ['entrant'], levelId, targetRoomId: 'empty', reason: 'level_isolation' }),
+    ])
+    expect(planIsolation(room({ roomId: 'r1', players: [entrant] }),
+      [target(room({ roomId: 'empty' }))], options, NOW)).toEqual([])
+    const directPeer = player({ playerId: 'direct-peer', levelId })
+    expect(planIsolation(room({ roomId: 'r1', players: [entrant, directPeer] }),
+      [target(room({ roomId: 'empty' }))], options, NOW)).toMatchObject([{ playerIds: ['entrant'] }])
+    expect(planIsolation(room({ roomId: 'r1', players: [directPeer, { ...entrant, pendingLevelSplit: false }] }),
+      [target(room({ roomId: 'empty' }))], options, NOW)).toEqual([])
+  })
+
+  it('does not move a protected resident without an in-room level change', () => {
     const options = { ...OPTIONS, protectedLevels: new Set([3905084854]) }
     const source = room({
       roomId: 'r1',

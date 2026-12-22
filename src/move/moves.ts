@@ -1,5 +1,7 @@
 import { Context, Effect, Layer, Ref } from 'effect'
-import { MAX_MOVE_GROUP, ROOM_CAPACITY, ResultCode, type ResolvedUdpEndpoint } from '@that-sky/qwd-protocol'
+import { MAX_MOVE_GROUP, ROOM_CAPACITY, ResultCode, type NotifyFrame, type ResolvedUdpEndpoint } from '@that-sky/qwd-protocol'
+import type { RoomSnapshot } from '../domain/room.js'
+import type { AllocationHoldsShape } from '../allocation/holds.js'
 import { NodeCommands, type NodeCommandsShape } from '../node/node-commands.js'
 import { CommandError } from '../node/pending-commands.js'
 import { DebugLog, type DebugLogShape } from '../http/debug-log.js'
@@ -32,6 +34,17 @@ import type { MovePlan } from './planner.js'
 
 export type MoveStatus = 'prepared' | 'committed' | 'completed' | 'failed' | 'cancelled'
 
+type MoveResult = Extract<NotifyFrame['event'], { _tag: 'move.result' }>
+type MoveFailureStage = 'target_prepare' | 'target_revalidate' | 'source_commit'
+
+interface MoveRoomCounts {
+  readonly physicalPlayers: number
+  readonly reservedSlots: number
+  readonly rosterPlayers: number
+  readonly playersByLevel: ReadonlyArray<{ readonly levelId: number; readonly players: number }>
+  readonly unknownLevelPlayers: number
+}
+
 export interface MoveTransaction {
   readonly moveId: string
   readonly playerIds: ReadonlyArray<string>
@@ -54,6 +67,8 @@ export interface MoveTransaction {
   readonly arrived: ReadonlyArray<string>
   readonly left: ReadonlyArray<string>
   readonly failed: ReadonlyArray<string>
+  readonly roomCountsBefore?: { readonly source: MoveRoomCounts; readonly target: MoveRoomCounts }
+  readonly sourceRejection?: { readonly phase: MoveResult['phase']; readonly reason: string }
   readonly expiredAt?: number | undefined
 }
 
@@ -64,6 +79,7 @@ export interface MoveOptions {
   readonly prepareTimeoutMs: number
   /** How long after commit the players have to arrive and leave. */
   readonly arrivalTimeoutMs: number
+  readonly protectedLevels?: ReadonlySet<number>
 }
 
 export interface ExecuteMoveInput {
@@ -74,7 +90,7 @@ export interface ExecuteMoveInput {
   readonly levelId?: number | undefined
 }
 
-/** Operator override: no policy gate applies, and the group may fill a room. */
+/** Operator override for ordinary rooms; the group may fill a room. */
 export interface ManualMoveInput {
   readonly sourceRoomId: string
   readonly targetRoomId: string
@@ -99,19 +115,17 @@ export interface MovesShape {
   /**
    * Operator override.
    *
-   * Manual moves ignore every planning policy: affinity bonds, level
-   * composition and the group-size ceiling are all planner concerns, and an
-   * operator asking for a move has already decided. Only physical facts remain
-   * enforced (the rooms exist, the players are there, the target has room).
+   * Manual moves still obey protected-room policy. In ordinary rooms the
+   * operator chooses the group; affinity and level composition do not apply.
+   * The rooms must exist, the players must be in the source, and the target
+   * must have room.
    *
    * The wire format carries at most `MAX_MOVE_GROUP` players per native move,
    * so a larger request is split into batches and run in order.
    */
   readonly executeManual: (input: ManualMoveInput) => Effect.Effect<ManualMoveResult, CommandError>
   /** A node reported that the source accepted or rejected the move. */
-  readonly noteMoveResult: (input: {
-    readonly moveId: string
-    readonly accepted: boolean
+  readonly noteMoveResult: (input: Pick<MoveResult, 'moveId' | 'accepted' | 'phase' | 'reason'> & {
     readonly movedPlayerIds: ReadonlyArray<string>
     readonly failedPlayerIds: ReadonlyArray<string>
   }) => Effect.Effect<void>
@@ -127,6 +141,7 @@ export interface MovesShape {
   }) => Effect.Effect<void>
   readonly get: (moveId: string) => Effect.Effect<MoveTransaction | undefined>
   readonly active: () => Effect.Effect<ReadonlyArray<MoveTransaction>>
+  readonly protectedDestinations?: () => Effect.Effect<ReadonlySet<string>>
   readonly list: () => Effect.Effect<ReadonlyArray<MoveTransaction>>
   /** Fail moves whose deadline passed and release their capacity. */
   readonly sweep: (now: number) => Effect.Effect<number>
@@ -135,6 +150,45 @@ export interface MovesShape {
 }
 
 export class Moves extends Context.Service<Moves, MovesShape>()('qwd/Moves') {}
+
+export const moveLogContext = (transaction: MoveTransaction) => ({
+  moveId: transaction.moveId,
+  reason: transaction.reason,
+  sourceRoomId: transaction.sourceRoomId,
+  targetRoomId: transaction.targetRoomId,
+  groupSize: transaction.playerIds.length,
+  levelId: transaction.levelId,
+  roomCountsBefore: transaction.roomCountsBefore,
+  deliveryDeadline: transaction.deliveryDeadline,
+})
+
+const moveProgress = (transaction: MoveTransaction) => ({
+  arrived: transaction.arrived,
+  left: transaction.left,
+  failed: transaction.failed,
+})
+
+const participantChange = (data: Readonly<Record<string, unknown>> | undefined) => {
+  const expected = data?.['expected']
+  const actual = data?.['actual']
+  if (!expected || typeof expected !== 'object' || !actual || typeof actual !== 'object') return undefined
+  const from = expected as Readonly<Record<string, unknown>>
+  const to = actual as Readonly<Record<string, unknown>>
+  const fromSession = from['sessionId']
+  const toSession = to['sessionId']
+  if ((typeof fromSession !== 'string' && typeof fromSession !== 'number') ||
+    (typeof toSession !== 'string' && typeof toSession !== 'number') ||
+    typeof from['levelId'] !== 'number' || typeof to['levelId'] !== 'number' ||
+    typeof from['lvSeq'] !== 'number' || typeof to['lvSeq'] !== 'number') return undefined
+  return {
+    playerId: typeof data?.['playerId'] === 'string' ? data['playerId'] : undefined,
+    sessionChanged: String(fromSession) !== String(toSession),
+    expectedLevelId: from['levelId'],
+    actualLevelId: to['levelId'],
+    expectedLvSeq: from['lvSeq'],
+    actualLvSeq: to['lvSeq'],
+  }
+}
 
 let sequence = 0
 
@@ -159,11 +213,13 @@ export interface MoveDeps {
   readonly endpoints: EndpointResolverShape
   readonly debugLog: DebugLogShape
   readonly metrics: MetricsShape
+  readonly holds?: Pick<AllocationHoldsShape, 'holdsFor'>
 }
 
 export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
   Effect.gen(function* () {
     const { rooms, nodes, commands, endpoints, debugLog, metrics } = deps
+    const protectedLevels: ReadonlySet<number> = options.protectedLevels ?? new Set()
     const transactions = yield* Ref.make<ReadonlyMap<string, MoveTransaction>>(new Map())
     /**
      * Target reservation details for each move that successfully prepared.
@@ -186,6 +242,26 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         return [next, new Map(value).set(moveId, next)]
       })
 
+    const roomCounts = (room: RoomSnapshot): Effect.Effect<MoveRoomCounts> =>
+      Effect.map(rooms.playersIn(room.roomId), (locations) => {
+        const levels = new Map<number, number>()
+        let rosterPlayers = 0
+        let unknownLevelPlayers = 0
+        for (const player of locations) {
+          if (player.leavingAt !== undefined) continue
+          rosterPlayers++
+          if (player.level === undefined) unknownLevelPlayers++
+          else levels.set(player.level, (levels.get(player.level) ?? 0) + 1)
+        }
+        return {
+          physicalPlayers: room.physicalPlayers,
+          reservedSlots: room.reservedSlots,
+          rosterPlayers,
+          playersByLevel: [...levels].sort(([a], [b]) => a - b).map(([levelId, players]) => ({ levelId, players })),
+          unknownLevelPlayers,
+        }
+      })
+
     const record = (
       category: 'move' | 'level',
       event: string,
@@ -199,7 +275,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         message,
         roomId: transaction.targetRoomId,
         playerIds: [...transaction.playerIds],
-        data: { moveId: transaction.moveId, reason: transaction.reason, ...data },
+        data: { ...moveLogContext(transaction), ...data },
       })
 
     /**
@@ -236,11 +312,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         )
         if (next !== undefined && next.status === final && previousStatus !== (final as MoveStatus)) {
           yield* metrics.increment('moves', [transaction.reason, final])
-          yield* record('move', 'move.resolved', `move ${transaction.moveId} ${final}`, next, {
-            arrived: [...next.arrived],
-            left: [...next.left],
-            failed: [...next.failed],
-          })
+          yield* record('move', 'move.resolved', `move ${transaction.moveId} ${final}`, next, moveProgress(next))
           if (final === 'failed') {
             yield* releaseHold(next)
           } else {
@@ -257,6 +329,8 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
       transaction: MoveTransaction,
       reason: string,
       code: number,
+      failureStage: MoveFailureStage,
+      details: Record<string, unknown> = {},
     ): Effect.Effect<CommandError> =>
       Effect.gen(function* () {
         yield* update(transaction.moveId, (current) =>
@@ -265,8 +339,46 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
         yield* metrics.increment('moves', [transaction.reason, 'failed'])
         yield* record('move', 'move.failed', `move ${transaction.moveId} failed: ${reason}`, transaction, {
           failure: reason,
+          failureStage,
+          code,
+          ...details,
         })
         return new CommandError({ message: reason, code })
+      })
+
+    const checkProtectedPolicy = (
+      input: ExecuteMoveInput,
+      participants: MoveTransaction['participants'],
+      target: RoomSnapshot,
+      ownReservations: number,
+    ): Effect.Effect<CommandError | undefined> =>
+      Effect.gen(function* () {
+        if (protectedLevels.size === 0) return undefined
+        const now = Date.now()
+        const sourceOccupancy = yield* rooms.occupancy(input.sourceRoomId, [], now)
+        const targetOccupancy = yield* rooms.occupancy(target.roomId, [], now)
+        if (!sourceOccupancy || !targetOccupancy) {
+          return new CommandError({ message: 'room disappeared during protected-level check', code: ResultCode.STALE_PLAN })
+        }
+        const movingProtected = participants.some(({ levelId }) => protectedLevels.has(levelId))
+        const sourceProtected = [...sourceOccupancy.levels].some((id) => protectedLevels.has(id))
+        if ((sourceProtected || movingProtected) && input.reason !== 'level_isolation') {
+          return new CommandError({ message: 'protected rooms only allow level isolation', code: ResultCode.CONFLICT })
+        }
+        if ([...targetOccupancy.levels].some((id) => protectedLevels.has(id))) {
+          return new CommandError({ message: 'protected rooms cannot receive a move', code: ResultCode.NO_CAPACITY })
+        }
+        if (movingProtected) {
+          if (participants.length !== 1 || participants[0]?.levelId !== input.levelId || sourceOccupancy.physical < 2) {
+            return new CommandError({ message: 'protected player no longer needs a split', code: ResultCode.CONFLICT })
+          }
+          const holds = yield* (deps.holds?.holdsFor(target.roomId, now) ?? Effect.succeed([]))
+          if (target.physicalPlayers !== 0 || target.reservedSlots > ownReservations ||
+            targetOccupancy.levels.size !== 0 || targetOccupancy.unknownLevels !== 0 || holds.length !== 0) {
+            return new CommandError({ message: 'protected split requires an unoccupied room', code: ResultCode.NO_CAPACITY })
+          }
+        }
+        return undefined
       })
 
     const execute: MovesShape['execute'] = (input): Effect.Effect<MoveOutcome, CommandError> =>
@@ -319,7 +431,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           // identity is not fully known (no level yet) still moves, and the
           // source is told to check presence only rather than a generation.
           if (location.sessionId === undefined || location.lvSeq === undefined || location.level === undefined) {
-            if (manual) continue
+            if (manual && protectedLevels.size === 0) continue
             return yield* new CommandError({
               message: `player ${playerId} has no complete identity`,
               code: ResultCode.STALE_PLAN,
@@ -333,6 +445,9 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           })
         }
 
+        const protectedRejection = yield* checkProtectedPolicy(input, participants, target, 0)
+        if (protectedRejection !== undefined) return yield* protectedRejection
+
         const now = Date.now()
         const transaction: MoveTransaction = {
           moveId: nextMoveId(now),
@@ -344,14 +459,23 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           status: 'prepared',
           createdAt: now,
           participants,
+          roomCountsBefore: { source: yield* roomCounts(source), target: yield* roomCounts(target) },
           arrived: [],
           left: [],
           failed: [],
         }
-        yield* Ref.update(transactions, (value) => new Map(value).set(transaction.moveId, transaction))
+        const claimed = yield* Ref.modify(transactions, (value) => {
+          const overlaps = (roomId: string) => roomId === source.roomId || roomId === target.roomId
+          for (const active of value.values()) {
+            if (isActive(active) && (overlaps(active.sourceRoomId) || overlaps(active.targetRoomId))) {
+              return [false, value] as const
+            }
+          }
+          return [true, new Map(value).set(transaction.moveId, transaction)] as const
+        })
+        if (!claimed) return yield* new CommandError({ message: 'a room already has an active move', code: ResultCode.CONFLICT })
         yield* record('move', 'move.prepared', `move ${transaction.moveId} planned`, transaction, {
-          sourceRoomId: source.roomId,
-          targetRoomId: target.roomId,
+          participants: participants.map(({ playerId, levelId, lvSeq }) => ({ playerId, levelId, lvSeq })),
         })
 
         // 1. Target reserves capacity.
@@ -383,7 +507,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           .pipe(Effect.result)
 
         if (prepared._tag === 'Failure') {
-          const error = yield* failMove(transaction, prepared.failure.message, prepared.failure.code)
+          const error = yield* failMove(transaction, prepared.failure.message, prepared.failure.code, 'target_prepare')
           return yield* error
         }
         if (prepared.success.code !== ResultCode.OK) {
@@ -391,12 +515,13 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
             transaction,
             prepared.success.message ?? 'target refused the reservation',
             prepared.success.code,
+            'target_prepare',
           )
           return yield* error
         }
         const lease = readLease(prepared.success.data)
         if (lease === undefined) {
-          const error = yield* failMove(transaction, 'target prepared without a lease', ResultCode.PROTOCOL_ERROR)
+          const error = yield* failMove(transaction, 'target prepared without a lease', ResultCode.PROTOCOL_ERROR, 'target_prepare')
           return yield* error
         }
 
@@ -422,7 +547,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           scope.resolve({ udpHost: target.advertisedHost, udpPort: target.udpPort }),
         )
         if (endpointResolved._tag === 'Failure') {
-          const error = yield* failMove(transaction, endpointResolved.failure.message, endpointResolved.failure.code)
+          const error = yield* failMove(transaction, endpointResolved.failure.message, endpointResolved.failure.code, 'target_revalidate')
           yield* cancelHold(transaction, target, prepared.success.data)
           return yield* error
         }
@@ -432,7 +557,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           currentTarget.nodeId !== target.nodeId ||
           currentTarget.epoch !== target.epoch
         ) {
-          const error = yield* failMove(transaction, 'target changed during prepare', ResultCode.STALE_PLAN)
+          const error = yield* failMove(transaction, 'target changed during prepare', ResultCode.STALE_PLAN, 'target_revalidate')
           yield* cancelHold(transaction, target, prepared.success.data)
           return yield* error
         }
@@ -447,7 +572,13 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           targetOccupancy === undefined ||
           currentTarget.physicalPlayers + reservedByNode + groupSize > ROOM_CAPACITY
         ) {
-          const error = yield* failMove(transaction, 'target room is full', ResultCode.NO_CAPACITY)
+          const error = yield* failMove(transaction, 'target room is full', ResultCode.NO_CAPACITY, 'target_revalidate')
+          yield* cancelHold(transaction, target, prepared.success.data)
+          return yield* error
+        }
+        const protectedRecheck = yield* checkProtectedPolicy(input, participants, currentTarget, groupSize)
+        if (protectedRecheck !== undefined) {
+          const error = yield* failMove(transaction, protectedRecheck.message, protectedRecheck.code, 'target_revalidate')
           yield* cancelHold(transaction, target, prepared.success.data)
           return yield* error
         }
@@ -459,7 +590,10 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
             (targetLevels.size === 0 ||
               (targetLevels.size === 1 && targetLevels.has([...movingLevels][0] as number)))
           if (!compatible) {
-            const error = yield* failMove(transaction, 'target level composition changed', ResultCode.STALE_PLAN)
+            const error = yield* failMove(transaction, 'target level composition changed', ResultCode.STALE_PLAN, 'target_revalidate', {
+              movingLevelIds: [...movingLevels],
+              targetLevelIds: [...targetLevels],
+            })
             yield* cancelHold(transaction, target, prepared.success.data)
             return yield* error
           }
@@ -498,7 +632,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           .pipe(Effect.result)
 
         if (committed._tag === 'Failure') {
-          const error = yield* failMove(transaction, committed.failure.message, committed.failure.code)
+          const error = yield* failMove(transaction, committed.failure.message, committed.failure.code, 'source_commit')
           yield* cancelHold(transaction, target, prepared.success.data)
           return yield* error
         }
@@ -507,6 +641,8 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
             transaction,
             committed.success.message ?? 'source refused the commit',
             committed.success.code,
+            'source_commit',
+            { participantChange: participantChange(committed.success.data) },
           )
           yield* cancelHold(transaction, target, prepared.success.data)
           return yield* error
@@ -594,7 +730,9 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
                 : {
                     kind: 'failed',
                     transaction: resolved,
-                    reason: resolved.status === 'failed' ? 'move failed' : 'move cancelled',
+                    reason: resolved.expiredAt !== undefined
+                      ? 'move deadline passed'
+                      : resolved.sourceRejection?.reason ?? (resolved.status === 'failed' ? 'move failed' : 'move cancelled'),
                   }
             }
             const now = Date.now()
@@ -603,7 +741,9 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
                 isActive(value) ? moved(value, { status: 'failed', expiredAt: now }) : value,
               )
               yield* metrics.increment('moves', [resolved.reason, 'failed'])
-              yield* record('move', 'move.expired', `move ${resolved.moveId} expired`, resolved)
+              yield* record('move', 'move.expired', `move ${resolved.moveId} expired`, resolved, {
+                failureStage: 'await_arrival', ...moveProgress(resolved),
+              })
               yield* releaseHold(resolved)
               return { kind: 'failed', transaction: resolved, reason: 'move deadline passed' }
             }
@@ -671,6 +811,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
           // mirror showing the player) may mark a participant as arrived.
           return
         }
+        const sourceRejection = { phase: input.phase, reason: input.reason ?? 'source reported move failure' }
         const next = yield* update(input.moveId, (value) => {
           if (!isActive(value)) return value
           const failed = new Set([
@@ -678,9 +819,13 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
             ...(input.failedPlayerIds.length > 0 ? input.failedPlayerIds : value.playerIds),
           ])
           const status = failed.size >= value.playerIds.length ? 'failed' : value.status
-          return moved(value, { failed: [...failed], status })
+          return moved(value, { failed: [...failed], status, sourceRejection })
         })
-        if (next !== undefined) {
+        if (next?.sourceRejection === sourceRejection) {
+          yield* record('move', 'move.source_rejected', `move ${next.moveId} rejected by source result`, next, {
+            sourceRejection,
+            ...moveProgress(next),
+          })
           yield* settle(next)
           if (next.status === 'failed') yield* releaseHold(next)
         }
@@ -689,7 +834,18 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
     const noteCompleted: MovesShape['noteCompleted'] = (input) =>
       Effect.gen(function* () {
         const current = (yield* Ref.get(transactions)).get(input.moveId)
-        if (current === undefined || !isActive(current)) return
+        if (current === undefined) return
+        if (!isActive(current)) {
+          const late = input.admittedPlayerIds.filter((id) => current.playerIds.includes(id) && !current.arrived.includes(id))
+          if (current.status === 'failed' && late.length > 0) {
+            yield* record('move', 'move.late_arrival', `move ${current.moveId} reported arrival after failure`, current, {
+              admittedPlayerIds: late,
+              sourceRejection: current.sourceRejection,
+              expiredAt: current.expiredAt,
+            })
+          }
+          return
+        }
         const next = yield* update(input.moveId, (value) => {
           if (!isActive(value)) return value
           const arrived = new Set([...value.arrived, ...input.admittedPlayerIds])
@@ -719,6 +875,10 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
     const active: MovesShape['active'] = () =>
       Effect.map(Ref.get(transactions), (value) => [...value.values()].filter(isActive))
 
+    const protectedDestinations = () => Effect.map(active(), (current) => new Set(current
+      .filter(({ levelId, reason }) => reason === 'level_isolation' && levelId !== undefined && protectedLevels.has(levelId))
+      .map(({ targetRoomId }) => targetRoomId)))
+
     const list: MovesShape['list'] = () =>
       Effect.map(Ref.get(transactions), (value) => [...value.values()])
 
@@ -736,7 +896,11 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
             isActive(value) ? moved(value, { status: 'failed', expiredAt: now }) : value,
           )
           yield* metrics.increment('moves', [transaction.reason, 'failed'])
-          yield* record('move', 'move.expired', `move ${transaction.moveId} expired`, transaction)
+          yield* record('move', 'move.expired', `move ${transaction.moveId} expired`, transaction, {
+            failureStage: transaction.status === 'prepared' ? 'target_prepare' : 'await_arrival',
+            deadline,
+            ...moveProgress(transaction),
+          })
           yield* releaseHold(transaction)
           expired += 1
         }
@@ -756,11 +920,8 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
     /**
      * Operator override.
      *
-     * Every policy a planner applies — affinity bonds, level composition, the
-     * seven-player ceiling — exists to keep automatic decisions sane. An
-     * operator asking for a specific move has already made that decision, so
-     * only physical limits remain: the rooms must exist, the players must be in
-     * the source, and the target must have capacity.
+     * Ordinary affinity and level composition checks are waived, but protected
+     * rooms and physical limits remain enforced.
      *
      * The native packet carries at most `MAX_MOVE_GROUP` players, so a larger
      * request is split into batches and run in order. Each batch is its own
@@ -807,6 +968,7 @@ export const makeMoves = (options: MoveOptions, deps: MoveDeps) =>
       noteDeparted,
       get,
       active,
+      protectedDestinations,
       list,
       sweep,
       reconcile,

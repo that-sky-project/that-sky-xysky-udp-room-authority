@@ -192,10 +192,7 @@ const MoveSection = Schema.Struct({
   levelChangeCooldownMs: durationMs(6_000, 120_000),
   /** A player who just joined a room is excluded from planning for this long. */
   joinSettleMs: durationMs(6_000, 120_000),
-  /**
-   * Levels that quarantine their room. Players on a protected level are never
-   * moved, the room is never a target, and any other level in it is moved out.
-   */
+  /** Levels excluded from allocation and ordinary moves. Entering one in a shared room triggers a split without a settle window. */
   protectedLevels: protectedLevelIds,
 })
 export type MoveSection = typeof MoveSection.Type

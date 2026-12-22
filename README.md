@@ -60,9 +60,16 @@ move carries at most seven.
 
 See `config.yml` for the full annotated sample.
 
-`move.protectedLevels` lists level ids whose rooms are quarantined: players on
-those levels are never moved, the room is never a target, and any other level in
-it is moved out.
+`move.protectedLevels` lists levels excluded from `/allocate` and ordinary moves.
+When a connected player switches to a protected level while sharing a room, accepted
+telemetry triggers level isolation directly. The entrant is moved to an empty,
+unreserved room; established occupants are not moved to make way for the entrant.
+This split skips the level-change, join, and re-migration cooldowns, but still needs
+a fresh player identity, a safe target and the normal prepare/commit handshake.
+An already separate protected room is not moved or merged and accepts direct UDP
+joins, not allocations or incoming manager moves. If an established protected
+room is observed with another ordinary level and no fresh protected entrant,
+level isolation may still separate the ordinary level.
 
 ## HTTP endpoints
 
@@ -87,10 +94,27 @@ that is the contract existing callers speak.
 | `GET /debug/cluster` | Cluster snapshot; `?summary=1` returns totals only |
 | `POST /debug/move` | Operator move `{ sourceRoomId, targetRoomId, playerIds }`; see below |
 
+### Migration diagnostics
+
+Group `/debug/logs` entries by `data.moveId`. `groupSize` is the number selected
+for one transaction, not the source room's size. `roomCountsBefore.source` and
+`.target` are manager observations before the target reservation. Each separates
+`physicalPlayers` (node-reported), `reservedSlots`, and `rosterPlayers` (non-leaving
+mirror entries); `playersByLevel` and `unknownLevelPlayers` describe the mirror
+roster, which can lag the physical count. These fields do not describe the room
+at completion and are not backfilled into old entries.
+
+`move.failed` identifies the failing stage and command code. A source identity
+mismatch may include `participantChange`, without session identifiers. After
+commit, `move.source_rejected` records the source result's `phase` and `reason`;
+`move.expired` instead records the deadline stage and known arrival/departure
+progress. A target admission reported for an already-failed move is logged as
+`move.late_arrival` without reopening the transaction.
+
 ### Manual moves
 
 `POST /debug/move` is an **operator override**. It runs the same transaction as the
-planner, but no planning policy applies:
+planner but cannot move into or out of protected rooms. In ordinary rooms:
 
 - affinity bonds are ignored, so a bonded peer may be moved alone;
 - level composition is ignored, so one group may span levels;
@@ -98,10 +122,10 @@ planner, but no planning policy applies:
   packet carries at most seven players, so the manager batches the rest, and each
   batch is its own transaction.
 
-Only physical facts remain enforced: the rooms must exist, the players must be in
-the source room, and the target must have capacity. A player whose identity
-(`sessionId`/`lvSeq`) is not complete still moves; the manager then omits the
-identity snapshot and the source validates presence only.
+Rooms must exist, players must be in the source room, and the target must have
+capacity. With protection configured, the manager also needs complete player
+identity to rule out protected participants. When protection is disabled, a
+manual move can still omit identity and validate presence only.
 
 The reply is `{ moves: [...] }`, one transaction outcome per batch.
 

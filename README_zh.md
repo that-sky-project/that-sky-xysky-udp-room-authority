@@ -63,8 +63,10 @@ npm start          # node dist/main.js
 | `move.*` | | 迁移事务的预留/准备/到达期限、重试与保护关卡 |
 | `debug.logBufferSize` | `2000` | `/debug/logs` 环形缓冲大小 |
 
-`move.protectedLevels` 列出会「隔离」其所在房间的关卡 id：这些关卡上的玩家永不被迁移，
-房间不能作为目标，混入的其他关卡会被搬出。
+`move.protectedLevels` 列出不参与 `/allocate` 和普通迁移的关卡 ID。房内玩家切到保护关卡且房间还有其他玩家时，
+QWD 收到切图遥测就发起拆分，只把该切图者迁往无玩家、无预留的空房。不等切图、加入或再次迁移的冷却，
+但仍要求有效会话、安全目标和正常迁移握手。已独立的保护房不迁移、不合并，不接收 QWD 分配或迁入，
+可直接连接 UDP。已有保护玩家的房间若后来混入普通关卡，且没有待隔离的保护关卡切图者，仍可拆出普通关卡。
 
 ## HTTP 端点
 
@@ -85,17 +87,28 @@ npm start          # node dist/main.js
 | `GET /debug/cluster` | 集群快照；`?summary=1` 只返回汇总 |
 | `POST /debug/move` | 运维手动迁移 `{ sourceRoomId, targetRoomId, playerIds }`，见下 |
 
+### 迁移诊断
+
+在 `/debug/logs` 里按 `data.moveId` 对齐同一事务。`groupSize` 是这一笔选中迁移的人数，不是源房总人数。
+`roomCountsBefore.source` 和 `.target` 是目标预留席位前 QWD 观察到的人数，分别记录节点上报的
+`physicalPlayers`、`reservedSlots` 和镜像未离场名册的 `rosterPlayers`。`playersByLevel` 与
+`unknownLevelPlayers` 统计的是镜像名册，可能与实占人数不同。这些数字不是迁移完成后的房间人数，不补写旧日志。
+
+`move.failed` 记录失败阶段与命令结果码；源端身份不匹配时可附 `participantChange`，不打印会话 ID。
+提交后，`move.source_rejected` 保留源端结果的 `phase` 和 `reason`；`move.expired` 则记录在哪个阶段超时，以及已知的入场和离场进度。
+若目标房在事务已失败后才上报同一 `moveId` 的入场，记录 `move.late_arrival`，不重新开启事务。
+
 ### 手动迁移
 
-`POST /debug/move` 是**运维覆盖**，与自动规划走同一套事务，但**不受规划策略约束**：
+`POST /debug/move` 是**运维覆盖**，与自动规划走同一套事务，但不能迁入或迁出保护房。在普通房间内：
 
 - 不看亲密度（硬亲和）——可以单独搬走一个已绑定同伴的玩家；
 - 不看关卡构成——可以把不同 level 的玩家放在同一组；
 - 不看分组上限——可一次指定整个房间；原生迁移报文每组最多 7 人，超过部分由管理器自动分批，
   每批是一个独立事务。
 
-仍然保留的只有物理约束：房间必须存在、玩家必须在源房间、目标必须有可用容量。玩家身份
-（`sessionId`/`lvSeq`）不完整时也照常迁移，此时管理器不附带身份快照，源节点只校验在场。
+房间必须存在、玩家必须在源房间、目标必须有可用容量。启用保护关卡时，还需要完整玩家身份以排除保护关卡参与者；
+关闭保护时，身份不完整的手动迁移仍可只校验在场。
 
 响应为 `{ moves: [...] }`，每个元素是一批的事务结果。
 

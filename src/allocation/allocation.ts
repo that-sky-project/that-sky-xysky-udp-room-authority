@@ -10,6 +10,7 @@ import { AllocationHolds, type AllocationHoldsShape } from './holds.js'
 import { EndpointResolver, type EndpointResolverShape } from './endpoint-resolver.js'
 import {
   DEFAULT_WEIGHTS,
+  hasProtectedLevel,
   occupancyAllowsLevel,
   selectRoom,
   type PolicyWeights,
@@ -92,6 +93,7 @@ export interface AllocationDeps {
   readonly holds: AllocationHoldsShape
   readonly endpoints: EndpointResolverShape
   readonly commands: NodeCommandsShape
+  readonly protectedDestinations?: () => Effect.Effect<ReadonlySet<string>>
 }
 
 const RETRYABLE = new Set<number>([
@@ -135,6 +137,15 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
         return next
       })
 
+    const protectedDestinations = deps.protectedDestinations ?? (() => Effect.succeed(new Set<string>()))
+    const roomProtected = (roomId: string, knownOccupancy?: Occupancy): Effect.Effect<boolean> =>
+      Effect.gen(function* () {
+        if (options.protectedLevels.size === 0) return false
+        if ((yield* protectedDestinations()).has(roomId)) return true
+        const occupancy = knownOccupancy ?? (yield* deps.rooms.occupancy(roomId, [], Date.now()))
+        return occupancy !== undefined && hasProtectedLevel(occupancy.levels, options.protectedLevels)
+      })
+
     /** Collect and rank every room that could accept this player right now. */
     const rankCandidates = (
       request: AllocationRequest,
@@ -144,6 +155,7 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
         const allRooms = yield* deps.rooms.rooms()
         const liveHolds = yield* deps.holds.outstanding(now)
         const deferredRooms = yield* deferred(now)
+        const protectedTargets = yield* protectedDestinations()
         const context: SelectionContext = {
           level: request.level,
           protectedLevels: options.protectedLevels,
@@ -158,6 +170,7 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
         for (const room of allRooms) {
           if (examined >= options.candidateRoomLimit) break
           examined += 1
+          if (protectedTargets.has(room.roomId)) continue
           const admitted = yield* deps.nodes.admission(room.nodeId, now)
           if (!admitted.allowed) continue
           const occupancy: Occupancy | undefined = yield* deps.rooms.occupancy(
@@ -219,12 +232,19 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
           return yield* fail('allocation deadline exceeded', ResultCode.NODE_TIMEOUT)
         }
 
+        if (request.level !== undefined && options.protectedLevels.has(request.level)) {
+          return yield* fail('protected level is not available through allocation', ResultCode.NO_CAPACITY)
+        }
+
         // 1. An already-placed player keeps their room.
         const known = yield* deps.rooms.location(request.playerId)
         if (known !== undefined && known.leavingAt === undefined) {
           const room = yield* deps.rooms.room(known.roomId)
           if (room !== undefined) {
             const endpoint = yield* resolveStable(room)
+            if (yield* roomProtected(room.roomId)) {
+              return yield* fail('protected room is not available through allocation', ResultCode.NO_CAPACITY)
+            }
             return {
               roomId: room.roomId,
               nodeId: room.nodeId,
@@ -240,6 +260,9 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
           const room = yield* deps.rooms.room(confirmed.roomId)
           if (room !== undefined) {
             const endpoint = yield* resolveStable(room)
+            if (yield* roomProtected(room.roomId)) {
+              return yield* fail('protected room is not available through allocation', ResultCode.NO_CAPACITY)
+            }
             return {
               roomId: room.roomId,
               nodeId: room.nodeId,
@@ -307,7 +330,8 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
           if (
             currentOccupancy === undefined ||
             currentOccupancy.available < 1 ||
-            !occupancyAllowsLevel(currentOccupancy, request.level)
+            !occupancyAllowsLevel(currentOccupancy, request.level) ||
+            (yield* roomProtected(room.roomId, currentOccupancy))
           ) {
             return yield* fail('selected room is no longer available', ResultCode.NO_CAPACITY)
           }
@@ -324,6 +348,9 @@ export const makeAllocation = (options: AllocationOptions, deps: AllocationDeps)
           })
           if (ack.code !== ResultCode.OK) {
             return yield* fail(ack.message ?? 'node refused the reservation', ack.code)
+          }
+          if (yield* roomProtected(room.roomId)) {
+            return yield* fail('room became protected while reserving', ResultCode.NO_CAPACITY)
           }
           const lease = readLease(ack.data)
           if (lease === undefined) {
